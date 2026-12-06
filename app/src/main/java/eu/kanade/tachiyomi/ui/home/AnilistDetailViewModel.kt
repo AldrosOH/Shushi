@@ -1,0 +1,681 @@
+package eu.kanade.tachiyomi.ui.home
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Assisted
+import dev.zacsweers.metro.AssistedFactory
+import dev.zacsweers.metro.AssistedInject
+import dev.zacsweers.metro.ContributesIntoMap
+import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactory
+import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactoryKey
+import eu.kanade.tachiyomi.data.coil.AnilistImagePrefetcher
+import eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
+import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
+import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
+import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
+import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import logcat.LogPriority
+import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.anime.interactor.GetLibraryAnime
+import tachiyomi.domain.history.interactor.GetHistory
+import tachiyomi.domain.library.model.LibraryAnime
+
+enum class DetailTab {
+    OVERVIEW,
+    EPISODES,
+    RELATIONS,
+}
+
+@Immutable
+data class DetailEpisodeUi(
+    val number: Int,
+    val title: String,
+    val thumbnail: String?,
+    val durationText: String?,
+    val description: String?,
+)
+
+@Immutable
+data class AnilistDetailUiState(
+    val rootAnime: HomeAnilistAnime? = null,
+    val detail: AnilistMediaDetail? = null,
+    val titleLogoUrl: String? = null,
+    val heroArtUrl: String? = null,
+    val seasons: List<AnilistSeasonEntry> = emptyList(),
+    val selectedSeasonIndex: Int = 0,
+    val selectedTab: DetailTab = DetailTab.EPISODES,
+    val episodes: List<DetailEpisodeUi> = emptyList(),
+    val selectedEpisodeNumber: Int = 1,
+    val continueSeasonNumber: Int = 1,
+    val continueEpisodeNumber: Int = 1,
+    val hasWatchProgress: Boolean = false,
+    val isLoading: Boolean = true,
+    val isLoadingSeasonEpisodes: Boolean = false,
+    val error: String? = null,
+    val watchlist: List<LibraryAnime> = emptyList(),
+    val watchlistNormalizedTitles: Set<String> = emptySet(),
+    val isWatchlistLoading: Boolean = false,
+    val autoStreamingEpisode: Int? = null,
+    val streamSheetState: StreamSheetState? = null,
+) {
+    val selectedSeason: AnilistSeasonEntry?
+        get() = seasons.getOrNull(selectedSeasonIndex)
+
+    val totalEpisodeCount: Int
+        get() = seasons.sumOf { it.episodeCount }.takeIf { it > 0 } ?: episodes.size
+
+    fun isInWatchlist(): Boolean {
+        val target = rootAnime ?: detail?.anime ?: return false
+        return target.isInNormalizedWatchlist(watchlistNormalizedTitles)
+    }
+}
+
+@AssistedInject
+class AnilistDetailViewModel(
+    @Assisted private val anilistId: Int,
+    @Assisted private val initialAnime: HomeAnilistAnime?,
+    private val anilistRepository: AnilistDiscoveryRepository,
+    private val streamHelper: AnilistSourceStreamHelper,
+    private val imagePrefetcher: AnilistImagePrefetcher,
+    private val getLibraryAnime: GetLibraryAnime,
+    private val getHistory: GetHistory,
+) : ViewModel() {
+
+    @AssistedFactory
+    @ManualViewModelAssistedFactoryKey
+    @ContributesIntoMap(AppScope::class)
+    interface Factory : ManualViewModelAssistedFactory {
+        fun create(anilistId: Int, initialAnime: HomeAnilistAnime?): AnilistDetailViewModel
+    }
+
+    private val detailLoadState = MutableStateFlow(
+        DetailLoadBundle(
+            rootAnime = initialAnime,
+            titleLogoUrl = anilistRepository.peekCachedTitleLogo(anilistId),
+            heroArtUrl = anilistRepository.peekCachedHeroArtUrl(anilistId),
+            isLoading = true,
+        ),
+    )
+    private val selectedTab = MutableStateFlow(DetailTab.EPISODES)
+    private val selectedEpisodeNumber = MutableStateFlow(1)
+    private val isWatchlistLoading = MutableStateFlow(false)
+    private val autoStreamingEpisode = MutableStateFlow<Int?>(null)
+    private val streamSheetState = MutableStateFlow<StreamSheetState?>(null)
+
+    private var preferredEpisodeForStream: Int? = null
+    private var seasonLoadJob: Job? = null
+    private var streamJob: Job? = null
+    private var episodeResolveJob: Job? = null
+
+    private val _events = Channel<HomeEvent>(Channel.UNLIMITED)
+    val events: Flow<HomeEvent> = _events.receiveAsFlow()
+
+    private val watchlistFlow = getLibraryAnime.subscribe()
+        .catch { error ->
+            logcat(LogPriority.ERROR, error) { "Failed to load watchlist in detail screen" }
+            emit(emptyList())
+        }
+
+    private val historyFlow = getHistory.subscribe("")
+        .catch { emit(emptyList()) }
+
+    private val uiControlsFlow = combine(
+        selectedTab,
+        selectedEpisodeNumber,
+        isWatchlistLoading,
+        autoStreamingEpisode,
+        streamSheetState,
+    ) { tab, epNum, wlLoading, autoEp, streamSheet ->
+        UiControlsBundle(tab, epNum, wlLoading, autoEp, streamSheet)
+    }
+
+    val state: StateFlow<AnilistDetailUiState> = combine(
+        detailLoadState,
+        watchlistFlow,
+        historyFlow,
+        uiControlsFlow,
+    ) { loadBundle, watchlist, historyList, controls ->
+        val watchlistKeys = watchlist.mapTo(HashSet()) { streamHelper.normalizeTitle(it.anime.title) }
+        val activeSeason = loadBundle.seasons.getOrNull(loadBundle.selectedSeasonIndex)
+        val candidateTitles = buildList {
+            activeSeason?.anime?.searchTitles()?.let(::addAll)
+            loadBundle.rootAnime?.searchTitles()?.let(::addAll)
+        }.map { streamHelper.normalizeTitle(it) }.toSet()
+
+        val historyMatch = historyList.firstOrNull { hist ->
+            streamHelper.normalizeTitle(hist.title) in candidateTitles
+        }
+
+        val continueSeasonNum = activeSeason?.seasonNumber ?: 1
+        val continueEpNum = historyMatch?.episodeNumber?.toInt()?.coerceAtLeast(1) ?: 1
+
+        AnilistDetailUiState(
+            rootAnime = loadBundle.rootAnime,
+            detail = loadBundle.detail,
+            titleLogoUrl = loadBundle.titleLogoUrl,
+            heroArtUrl = loadBundle.heroArtUrl,
+            seasons = loadBundle.seasons,
+            selectedSeasonIndex = loadBundle.selectedSeasonIndex,
+            selectedTab = controls.selectedTab,
+            episodes = loadBundle.episodes,
+            selectedEpisodeNumber = controls.selectedEpisodeNumber,
+            continueSeasonNumber = continueSeasonNum,
+            continueEpisodeNumber = continueEpNum,
+            hasWatchProgress = historyMatch != null,
+            isLoading = loadBundle.isLoading,
+            isLoadingSeasonEpisodes = loadBundle.isLoadingSeasonEpisodes,
+            error = loadBundle.error,
+            watchlist = watchlist,
+            watchlistNormalizedTitles = watchlistKeys,
+            isWatchlistLoading = controls.isWatchlistLoading,
+            autoStreamingEpisode = controls.autoStreamingEpisode,
+            streamSheetState = controls.streamSheetState,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = AnilistDetailUiState(
+            rootAnime = initialAnime,
+            titleLogoUrl = anilistRepository.peekCachedTitleLogo(anilistId),
+            heroArtUrl = anilistRepository.peekCachedHeroArtUrl(anilistId),
+        ),
+    )
+
+    init {
+        loadDetail()
+    }
+
+    fun refresh() {
+        loadDetail(forceRefresh = true)
+    }
+
+    private fun loadDetail(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            detailLoadState.update { it.copy(isLoading = it.detail == null, error = null) }
+
+            // Fetch logo independently so it renders immediately without waiting for detail/Kitsu/season hops
+            val fastLogoJob = launch {
+                val url = anilistRepository.getAnimeTitleLogo(
+                    anilistId = anilistId,
+                    idMal = initialAnime?.idMal,
+                    forceRefresh = forceRefresh,
+                )
+                if (!url.isNullOrBlank()) {
+                    imagePrefetcher.prefetchUrls(listOf(url))
+                    detailLoadState.update { current ->
+                        if (current.titleLogoUrl != url) current.copy(titleLogoUrl = url) else current
+                    }
+                }
+            }
+
+            initialAnime?.let { target ->
+                launch {
+                    val heroAssets = anilistRepository.getBatchHeroMediaAssets(
+                        animes = listOf(target),
+                        forceRefresh = forceRefresh,
+                    )[anilistId]
+                    val artUrl = heroAssets?.posterUrl ?: heroAssets?.backdropUrl
+                    if (!artUrl.isNullOrBlank()) {
+                        imagePrefetcher.prefetchUrls(listOf(artUrl))
+                        detailLoadState.update { current ->
+                            if (current.heroArtUrl == null) current.copy(heroArtUrl = artUrl) else current
+                        }
+                    }
+                }
+            }
+
+            anilistRepository.getMediaDetail(anilistId, forceRefresh = forceRefresh)
+                .onSuccess { detail ->
+                    val kitsuDeferred = async {
+                        anilistRepository.getSeasonEpisodesMetadata(detail.anime, forceRefresh = forceRefresh)
+                    }
+                    val seasonsDeferred = async {
+                        anilistRepository.getSeasonChain(detail)
+                    }
+
+                    if (initialAnime?.idMal == null && detail.anime.idMal != null) {
+                        launch {
+                            fastLogoJob.join()
+                            if (detailLoadState.value.titleLogoUrl == null) {
+                                anilistRepository.getAnimeTitleLogo(
+                                    anilistId = detail.anime.id,
+                                    idMal = detail.anime.idMal,
+                                    forceRefresh = forceRefresh,
+                                )?.let { malLogo ->
+                                    imagePrefetcher.prefetchUrls(listOf(malLogo))
+                                    detailLoadState.update { it.copy(titleLogoUrl = malLogo) }
+                                }
+                            }
+                        }
+                    }
+
+                    val airedSoFar = detail.nextAiringEpisode?.minus(1)?.takeIf { it > 0 }
+                    val initialCount = detail.anime.episodes
+                        ?: airedSoFar
+                        ?: detail.streamingEpisodes.size.takeIf { it > 0 }
+                        ?: if (detail.anime.format == "MOVIE") 1 else 12
+                    val initialEpisodes = buildEpisodeList(
+                        detail = detail,
+                        kitsuMeta = emptyList(),
+                        seasonNumber = 1,
+                        targetCount = initialCount,
+                    )
+
+                    // Show overview, relations, trailer, and initial episode count right away
+                    detailLoadState.update { current ->
+                        current.copy(
+                            rootAnime = detail.anime,
+                            detail = detail,
+                            seasons = current.seasons.ifEmpty {
+                                listOf(
+                                    AnilistSeasonEntry(
+                                        seasonNumber = 1,
+                                        anime = detail.anime,
+                                        episodeCount = initialCount,
+                                    ),
+                                )
+                            },
+                            episodes = if (current.episodes.isEmpty() || current.episodes.size != initialCount) {
+                                initialEpisodes
+                            } else {
+                                current.episodes
+                            },
+                            isLoading = false,
+                            isLoadingSeasonEpisodes = true,
+                            error = null,
+                        )
+                    }
+
+                    // Silently pre-warm related anime logo URLs for fast detail navigation
+                    val relIds = detail.relations.map { it.anime.id }.distinct().take(12)
+                    if (relIds.isNotEmpty()) {
+                        launch {
+                            anilistRepository.prefetchBatchTitleLogos(relIds)
+                        }
+                    }
+
+                    // Publish accurate season list first without blocking on Taizen/Kitsu episode metadata
+                    val fullSeasons = seasonsDeferred.await()
+                    val selectedIdx = fullSeasons.indexOfFirst { it.anime.id == anilistId }
+                        .takeIf { it >= 0 } ?: 0
+                    val chosenSeason = fullSeasons.getOrNull(selectedIdx)
+                    val resolvedSeasonNum = chosenSeason?.seasonNumber ?: 1
+                    val resolvedCount = chosenSeason?.episodeCount ?: initialCount
+
+                    val seasonBaselineEpisodes = buildEpisodeList(
+                        detail = detail,
+                        kitsuMeta = emptyList(),
+                        seasonNumber = resolvedSeasonNum,
+                        targetCount = resolvedCount,
+                    )
+
+                    detailLoadState.update { current ->
+                        current.copy(
+                            rootAnime = detail.anime,
+                            detail = detail,
+                            seasons = fullSeasons,
+                            selectedSeasonIndex = selectedIdx,
+                            episodes = seasonBaselineEpisodes,
+                            isLoading = false,
+                            error = null,
+                        )
+                    }
+
+                    // Enrich episode titles, thumbnails, durations, and descriptions once ready
+                    val metaEpisodes = kitsuDeferred.await()
+                    val enrichedEpisodes = buildEpisodeList(
+                        detail = detail,
+                        kitsuMeta = metaEpisodes,
+                        seasonNumber = resolvedSeasonNum,
+                        targetCount = resolvedCount,
+                    )
+
+                    detailLoadState.update { current ->
+                        if (current.selectedSeasonIndex == selectedIdx) {
+                            current.copy(
+                                episodes = enrichedEpisodes,
+                                isLoadingSeasonEpisodes = false,
+                            )
+                        } else {
+                            current.copy(isLoadingSeasonEpisodes = false)
+                        }
+                    }
+                }
+                .onFailure { error ->
+                    logcat(LogPriority.ERROR, error) { "Failed to load AniList detail for $anilistId" }
+                    detailLoadState.update {
+                        it.copy(
+                            isLoading = false,
+                            isLoadingSeasonEpisodes = false,
+                            error = error.message ?: "Failed to load anime details",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun selectTab(tab: DetailTab) {
+        selectedTab.value = tab
+    }
+
+    fun selectSeason(index: Int) {
+        val currentSeasons = detailLoadState.value.seasons
+        val season = currentSeasons.getOrNull(index) ?: return
+        if (detailLoadState.value.selectedSeasonIndex == index) return
+
+        selectedEpisodeNumber.value = 1
+        val instantSeasonPlaceholders = buildEpisodesFromKitsuOrPlaceholder(
+            anime = season.anime,
+            kitsuMeta = emptyList(),
+            targetCount = season.episodeCount,
+        )
+        detailLoadState.update {
+            it.copy(
+                selectedSeasonIndex = index,
+                episodes = instantSeasonPlaceholders,
+                isLoadingSeasonEpisodes = true,
+            )
+        }
+
+        seasonLoadJob?.cancel()
+        seasonLoadJob = viewModelScope.launch {
+            val detailDeferred = async { anilistRepository.getMediaDetail(season.anime.id) }
+            val kitsuDeferred = async { anilistRepository.getSeasonEpisodesMetadata(season.anime) }
+
+            val detailResult = detailDeferred.await()
+            val kitsuMeta = kitsuDeferred.await()
+
+            val seasonDetail = detailResult.getOrNull()
+            val eps = if (seasonDetail != null) {
+                buildEpisodeList(
+                    detail = seasonDetail,
+                    kitsuMeta = kitsuMeta,
+                    seasonNumber = season.seasonNumber,
+                    targetCount = season.episodeCount,
+                )
+            } else {
+                buildEpisodesFromKitsuOrPlaceholder(
+                    anime = season.anime,
+                    kitsuMeta = kitsuMeta,
+                    targetCount = season.episodeCount,
+                )
+            }
+
+            detailLoadState.update { current ->
+                if (current.selectedSeasonIndex == index) {
+                    current.copy(
+                        episodes = eps,
+                        isLoadingSeasonEpisodes = false,
+                    )
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
+    fun toggleWatchlist() {
+        val target = state.value.rootAnime ?: state.value.detail?.anime ?: return
+        if (isWatchlistLoading.value) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            isWatchlistLoading.value = true
+            try {
+                when (val result = streamHelper.resolveWatchlistToggle(target, state.value.watchlist)) {
+                    is AnilistSourceStreamHelper.WatchlistToggleResult.Updated ->
+                        _events.send(HomeEvent.WatchlistUpdated(added = result.added))
+                    AnilistSourceStreamHelper.WatchlistToggleResult.NoSourcesInstalled ->
+                        _events.send(HomeEvent.RequireExtensionForWatchlist)
+                    AnilistSourceStreamHelper.WatchlistToggleResult.NoSourceMatch ->
+                        _events.send(HomeEvent.NoSourceMatchForWatchlist(target))
+                }
+            } finally {
+                isWatchlistLoading.value = false
+            }
+        }
+    }
+
+    fun onContinueOrWatchClicked() {
+        val ep = if (state.value.hasWatchProgress) {
+            state.value.continueEpisodeNumber
+        } else {
+            state.value.selectedEpisodeNumber
+        }
+        streamEpisodeAutomatically(ep)
+    }
+
+    fun streamEpisodeAutomatically(episodeNumber: Int) {
+        if (autoStreamingEpisode.value != null) return
+
+        val seasons = state.value.seasons
+        val selectedIdx = state.value.selectedSeasonIndex
+        val seasonEntry = seasons.getOrNull(selectedIdx)
+        val seasonAnime = seasonEntry?.anime ?: state.value.rootAnime ?: return
+        val seasonNum = seasonEntry?.seasonNumber ?: 1
+        val cumulativeOffset = if (selectedIdx > 0) {
+            seasons.take(selectedIdx).sumOf { it.episodeCount }
+        } else {
+            0
+        }
+        val rootSeriesTitles = seasons.firstOrNull()?.anime?.searchTitles()
+            ?: state.value.rootAnime?.searchTitles().orEmpty()
+
+        selectedEpisodeNumber.value = episodeNumber
+        preferredEpisodeForStream = episodeNumber
+
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch(Dispatchers.IO) {
+            autoStreamingEpisode.value = episodeNumber
+            try {
+                when (
+                    val result = streamHelper.autoStreamEpisode(
+                        target = seasonAnime,
+                        episodeNumber = episodeNumber,
+                        watchlist = state.value.watchlist,
+                        seasonNumber = seasonNum,
+                        cumulativeEpisodeOffset = cumulativeOffset,
+                        rootSeriesTitles = rootSeriesTitles,
+                    )
+                ) {
+                    is AnilistSourceStreamHelper.AutoStreamResult.ReadyToPlay -> {
+                        _events.send(
+                            HomeEvent.OpenPlayer(
+                                animeId = result.animeId,
+                                episodeId = result.episodeId,
+                                hosters = result.hosters,
+                            ),
+                        )
+                    }
+
+                    is AnilistSourceStreamHelper.AutoStreamResult.FallbackToPicker -> {
+                        streamSheetState.value = StreamSheetState(
+                            target = seasonAnime,
+                            isSearchingSources = false,
+                            hasInstalledSources = result.hasInstalledSources,
+                            matches = result.matches,
+                            streamError = if (result.hasInstalledSources && result.matches.isNotEmpty()) {
+                                "AUTO_FAILED"
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
+            } finally {
+                autoStreamingEpisode.value = null
+            }
+        }
+    }
+
+    fun streamChosenMatch(match: SourceStreamMatch) {
+        if (streamSheetState.value?.streamingAnimeId != null) return
+
+        val seasons = state.value.seasons
+        val selectedIdx = state.value.selectedSeasonIndex
+        val seasonEntry = seasons.getOrNull(selectedIdx)
+        val seasonTarget = seasonEntry?.anime ?: state.value.rootAnime
+        val seasonNum = seasonEntry?.seasonNumber ?: 1
+        val cumulativeOffset = if (selectedIdx > 0) {
+            seasons.take(selectedIdx).sumOf { it.episodeCount }
+        } else {
+            0
+        }
+
+        episodeResolveJob?.cancel()
+        episodeResolveJob = viewModelScope.launch(Dispatchers.IO) {
+            streamSheetState.update { it?.copy(streamingAnimeId = match.anime.id, streamError = null) }
+            when (
+                val result = streamHelper.resolveEpisodeToStream(
+                    match = match,
+                    preferredEpisodeNumber = preferredEpisodeForStream,
+                    seasonTarget = seasonTarget,
+                    seasonNumber = seasonNum,
+                    cumulativeEpisodeOffset = cumulativeOffset,
+                )
+            ) {
+                is AnilistSourceStreamHelper.StreamResolutionResult.PlayEpisode -> {
+                    dismissStreamSheet()
+                    _events.send(
+                        HomeEvent.OpenPlayer(
+                            animeId = result.animeId,
+                            episodeId = result.episodeId,
+                            hosters = result.hosters,
+                        ),
+                    )
+                }
+                is AnilistSourceStreamHelper.StreamResolutionResult.OpenAnime -> {
+                    dismissStreamSheet()
+                    _events.send(HomeEvent.OpenAnimeScreen(animeId = result.animeId, fromSource = true))
+                }
+                AnilistSourceStreamHelper.StreamResolutionResult.NoEpisodes -> {
+                    streamSheetState.update {
+                        it?.copy(streamingAnimeId = null, streamError = "NO_EPISODES")
+                    }
+                }
+                is AnilistSourceStreamHelper.StreamResolutionResult.Error -> {
+                    streamSheetState.update {
+                        it?.copy(streamingAnimeId = null, streamError = result.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissStreamSheet() {
+        episodeResolveJob?.cancel()
+        streamSheetState.value = null
+        preferredEpisodeForStream = null
+    }
+
+    private fun buildEpisodeList(
+        detail: AnilistMediaDetail,
+        kitsuMeta: List<KitsuEpisodeMeta>,
+        seasonNumber: Int,
+        targetCount: Int,
+    ): List<DetailEpisodeUi> {
+        val anime = detail.anime
+        if (kitsuMeta.isNotEmpty()) {
+            return buildEpisodesFromKitsuOrPlaceholder(anime, kitsuMeta, targetCount)
+        }
+
+        // AniList often attaches Season 1's Crunchyroll streamingEpisodes (e.g. 26 eps) onto later seasons (7/8/11 eps).
+        // Only use AniList streamingEpisodes if this is Season 1 or the count matches this season's episode count.
+        val trustAniListStreaming = seasonNumber == 1 ||
+            (detail.streamingEpisodes.isNotEmpty() && detail.streamingEpisodes.size <= targetCount)
+
+        val byNumber = if (trustAniListStreaming) {
+            detail.streamingEpisodes.associateBy { it.number }
+        } else {
+            emptyMap()
+        }
+        val durationText = anime.durationMinutes?.let { "${it}m" }
+        val count = targetCount.coerceAtLeast(1)
+
+        return (1..count).map { num ->
+            val streamEp = byNumber[num]
+            DetailEpisodeUi(
+                number = num,
+                title = streamEp?.title ?: "Episode $num",
+                thumbnail = streamEp?.thumbnail ?: anime.bannerImage ?: anime.coverImage,
+                durationText = durationText,
+                description = if (streamEp == null && num == 1 && anime.description.isNotBlank()) {
+                    anime.description
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    private fun buildEpisodesFromKitsuOrPlaceholder(
+        anime: HomeAnilistAnime,
+        kitsuMeta: List<KitsuEpisodeMeta>,
+        targetCount: Int,
+    ): List<DetailEpisodeUi> {
+        val kitsuByNumber = kitsuMeta.associateBy { it.number }
+        val count = resolveEffectiveEpisodeCount(anime = anime, targetCount = targetCount, kitsuMeta = kitsuMeta)
+        val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
+        val fallbackThumb = anime.bannerImage ?: anime.coverImage
+
+        return (1..count).map { num ->
+            val kitsu = kitsuByNumber[num]
+            DetailEpisodeUi(
+                number = num,
+                title = kitsu?.title ?: "Episode $num",
+                thumbnail = kitsu?.thumbnail ?: fallbackThumb,
+                durationText = kitsu?.durationMinutes?.let { "${it}m" } ?: fallbackDuration,
+                description = kitsu?.synopsis,
+            )
+        }
+    }
+
+    private data class DetailLoadBundle(
+        val rootAnime: HomeAnilistAnime? = null,
+        val detail: AnilistMediaDetail? = null,
+        val titleLogoUrl: String? = null,
+        val heroArtUrl: String? = null,
+        val seasons: List<AnilistSeasonEntry> = emptyList(),
+        val selectedSeasonIndex: Int = 0,
+        val episodes: List<DetailEpisodeUi> = emptyList(),
+        val isLoading: Boolean = false,
+        val isLoadingSeasonEpisodes: Boolean = false,
+        val error: String? = null,
+    )
+
+    private data class UiControlsBundle(
+        val selectedTab: DetailTab,
+        val selectedEpisodeNumber: Int,
+        val isWatchlistLoading: Boolean,
+        val autoStreamingEpisode: Int?,
+        val streamSheetState: StreamSheetState?,
+    )
+}
+
+internal fun resolveEffectiveEpisodeCount(
+    anime: HomeAnilistAnime,
+    targetCount: Int,
+    kitsuMeta: List<KitsuEpisodeMeta>,
+): Int {
+    val hasKnownEpisodeCount = anime.episodes != null && anime.episodes > 0
+    if (hasKnownEpisodeCount || anime.format == "MOVIE") {
+        return targetCount.coerceAtLeast(1)
+    }
+    val maxKitsuNum = kitsuMeta.maxOfOrNull { it.number } ?: 0
+    return maxOf(targetCount, maxKitsuNum).coerceAtLeast(1)
+}

@@ -1,0 +1,1605 @@
+package eu.kanade.presentation.home
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import coil3.compose.AsyncImage
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.request.crossfade
+import coil3.size.Precision
+import coil3.size.Scale
+import coil3.size.Size
+import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
+import eu.kanade.tachiyomi.data.track.anilist.AnilistRelationEntry
+import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
+import eu.kanade.tachiyomi.data.track.anilist.AnilistTrailer
+import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
+import eu.kanade.tachiyomi.ui.home.AnilistDetailUiState
+import eu.kanade.tachiyomi.ui.home.DetailEpisodeUi
+import eu.kanade.tachiyomi.ui.home.DetailTab
+import eu.kanade.tachiyomi.ui.home.SourceStreamMatch
+import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.automirroredrounded.ArrowBack
+import mihon.icons.materialsymbols.automirroredrounded.FormatListBulleted
+import mihon.icons.materialsymbols.rounded.Add
+import mihon.icons.materialsymbols.rounded.CalendarMonth
+import mihon.icons.materialsymbols.rounded.Check
+import mihon.icons.materialsymbols.rounded.Close
+import mihon.icons.materialsymbols.rounded.Info
+import mihon.icons.materialsymbols.rounded.Share
+import mihon.icons.materialsymbols.rounded.Star
+import mihon.icons.materialsymbols.roundedfilled.Layers
+import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import tachiyomi.i18n.animiru.AMMR
+import tachiyomi.presentation.core.i18n.stringResource
+import tachiyomi.presentation.core.theme.SfProFontFamily
+import java.util.Locale
+import mihon.icons.materialsymbols.roundedfilled.Star as FilledStar
+
+private val DetailDividerColor = Color.White.copy(alpha = 0.08f)
+private val DetailButtonBorder = Color.White.copy(alpha = 0.16f)
+private val DetailButtonShape = RoundedCornerShape(8.dp)
+
+@Composable
+fun AnilistAnimeDetailPage(
+    state: AnilistDetailUiState,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onSelectTab: (DetailTab) -> Unit,
+    onSelectSeason: (Int) -> Unit,
+    onClickContinueOrWatch: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+    onClickEpisode: (Int) -> Unit,
+    onClickRelatedAnime: (HomeAnilistAnime) -> Unit,
+    onStreamMatch: (SourceStreamMatch) -> Unit,
+    onOpenMatchEpisodes: (SourceStreamMatch) -> Unit,
+    onDismissStreamSheet: () -> Unit,
+    onInstallExtensions: () -> Unit,
+    onSearchAllSources: (String) -> Unit,
+) {
+    val anime = state.detail?.anime ?: state.rootAnime
+    val trailer = state.detail?.trailer
+    var isPlayingTrailer by remember(anime?.id) { mutableStateOf(false) }
+
+    Scaffold(
+        containerColor = HomeBackground,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    ) { _ ->
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(HomeBackground)
+                .navigationBarsPadding(),
+        ) {
+            val isWide = maxWidth >= 620.dp
+            val relationColumns = when {
+                maxWidth >= 900.dp -> 5
+                maxWidth >= 620.dp -> 4
+                else -> 3
+            }
+
+            when {
+                anime == null && state.isLoading -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
+                    }
+                }
+
+                anime == null -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = state.error ?: "Unable to load anime details",
+                                color = HomeTextSecondary,
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = onRetry,
+                                shape = DetailButtonShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.White,
+                                    contentColor = HomeBackground,
+                                ),
+                            ) {
+                                Text("Retry", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    val relationRows = remember(state.detail?.relations, relationColumns) {
+                        state.detail?.relations.orEmpty().chunked(relationColumns)
+                    }
+                    var sortNewestFirst by remember(anime.id) { mutableStateOf(false) }
+                    val displayedEpisodes = remember(state.episodes, sortNewestFirst) {
+                        if (sortNewestFirst) state.episodes.reversed() else state.episodes
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 36.dp),
+                    ) {
+                        item(key = "detail_hero_header") {
+                            KurosawDetailHeader(
+                                anime = anime,
+                                trailer = trailer,
+                                isPlayingTrailer = isPlayingTrailer,
+                                onToggleTrailerPlay = { isPlayingTrailer = !isPlayingTrailer },
+                                isWide = isWide,
+                                state = state,
+                                onBack = onBack,
+                                onWatch = onClickContinueOrWatch,
+                                onToggleWatchlist = onToggleWatchlist,
+                            )
+                        }
+
+                        item(key = "detail_tabs_bar") {
+                            KurosawDetailTabBar(
+                                selectedTab = state.selectedTab,
+                                episodeCount = state.totalEpisodeCount,
+                                relationCount = state.detail?.relations?.size ?: 0,
+                                onSelectTab = onSelectTab,
+                            )
+                        }
+
+                        when (state.selectedTab) {
+                            DetailTab.OVERVIEW -> {
+                                item(key = "detail_overview_content") {
+                                    KurosawOverviewSection(
+                                        anime = anime,
+                                        detail = state.detail,
+                                        isWide = isWide,
+                                    )
+                                }
+                            }
+
+                            DetailTab.EPISODES -> {
+                                if (state.seasons.size > 1) {
+                                    item(key = "detail_seasons_row") {
+                                        KurosawSeasonsSelectorRow(
+                                            seasons = state.seasons,
+                                            selectedSeasonIndex = state.selectedSeasonIndex,
+                                            onSelectSeason = onSelectSeason,
+                                        )
+                                    }
+                                }
+
+                                if (state.isLoadingSeasonEpisodes) {
+                                    item(key = "episodes_loading_bar") {
+                                        LinearProgressIndicator(
+                                            color = Color.White,
+                                            trackColor = KurosawSurfaceBg,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                                .height(2.dp),
+                                        )
+                                    }
+                                }
+
+                                if (state.episodes.isEmpty()) {
+                                    item(key = "episodes_empty") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(32.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(26.dp),
+                                                color = Color.White,
+                                                strokeWidth = 2.dp,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    item(key = "episodes_controls_row") {
+                                        EpisodesFilterControlsRow(
+                                            sortNewestFirst = sortNewestFirst,
+                                            episodeCount = displayedEpisodes.size,
+                                            isMovie = anime.format == "MOVIE",
+                                            onToggleSort = { sortNewestFirst = !sortNewestFirst },
+                                        )
+                                    }
+                                    items(
+                                        items = displayedEpisodes,
+                                        key = { "detail_ep_${state.selectedSeasonIndex}_${it.number}" },
+                                        contentType = { "episode_row" },
+                                    ) { ep ->
+                                        KurosawEpisodeRowCard(
+                                            episode = ep,
+                                            anime = anime,
+                                            seasonNumber = state.selectedSeason?.seasonNumber ?: 1,
+                                            isSelected = ep.number == state.selectedEpisodeNumber,
+                                            isStreaming = state.autoStreamingEpisode == ep.number,
+                                            anyStreaming = state.autoStreamingEpisode != null,
+                                            onClick = { onClickEpisode(ep.number) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            DetailTab.RELATIONS -> {
+                                val relations = state.detail?.relations.orEmpty()
+                                if (relations.isEmpty()) {
+                                    item(key = "relations_empty") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(32.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = if (state.isLoading) {
+                                                    "Loading…"
+                                                } else {
+                                                    stringResource(AMMR.strings.detail_no_relations)
+                                                },
+                                                color = HomeTextSecondary,
+                                                fontSize = 14.sp,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    item(key = "relations_top_spacer") {
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                    }
+                                    items(
+                                        items = relationRows,
+                                        key = { row -> "rel_row_${row.firstOrNull()?.anime?.id ?: 0}" },
+                                        contentType = { "relation_row" },
+                                    ) { rowItems ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 5.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            for (colIdx in 0 until relationColumns) {
+                                                val entry = rowItems.getOrNull(colIdx)
+                                                if (entry != null) {
+                                                    KurosawRelationTile(
+                                                        entry = entry,
+                                                        onClick = { onClickRelatedAnime(entry.anime) },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .aspectRatio(2f / 3f),
+                                                    )
+                                                } else {
+                                                    Spacer(modifier = Modifier.weight(1f))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.streamSheetState?.let { streamState ->
+        HomeStreamSourcesSheet(
+            state = streamState,
+            onDismiss = onDismissStreamSheet,
+            onStreamMatch = onStreamMatch,
+            onOpenEpisodes = onOpenMatchEpisodes,
+            onInstallExtensions = {
+                onDismissStreamSheet()
+                onInstallExtensions()
+            },
+            onSearchAllSources = {
+                val title = streamState.target.title
+                onDismissStreamSheet()
+                onSearchAllSources(title)
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun KurosawDetailHeader(
+    anime: HomeAnilistAnime,
+    trailer: AnilistTrailer?,
+    isPlayingTrailer: Boolean,
+    onToggleTrailerPlay: () -> Unit,
+    isWide: Boolean,
+    state: AnilistDetailUiState,
+    onBack: () -> Unit,
+    onWatch: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+) {
+    val context = LocalContext.current
+    val heroHeight = if (isWide) 330.dp else 305.dp
+    val hasYoutubeTrailer = trailer != null && trailer.site.equals("youtube", ignoreCase = true)
+    val backdropUrl = state.heroArtUrl ?: anime.coverImage ?: anime.bannerImage
+    val backdropRequest = remember(backdropUrl, context) {
+        ImageRequest.Builder(context)
+            .data(backdropUrl)
+            .memoryCacheKey(backdropUrl)
+            .diskCacheKey(backdropUrl)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .size(Size(1600, 1600))
+            .scale(Scale.FILL)
+            .precision(Precision.INEXACT)
+            .allowHardware(true)
+            .crossfade(false)
+            .build()
+    }
+
+    val logoUrl = state.titleLogoUrl
+    var logoReady by remember(logoUrl) { mutableStateOf(false) }
+    var logoFailed by remember(logoUrl) { mutableStateOf(false) }
+    var showTextTitle by remember(anime.id) { mutableStateOf(false) }
+
+    val canShowLogo = logoUrl != null && logoReady && !logoFailed
+    val showingLogo = canShowLogo && !showTextTitle
+    val logoAlpha by animateFloatAsState(
+        targetValue = if (showingLogo) 1f else 0f,
+        animationSpec = tween(durationMillis = 240),
+        label = "detailLogoFade",
+    )
+    val textAlpha by animateFloatAsState(
+        targetValue = if (!showingLogo) 1f else 0f,
+        animationSpec = tween(durationMillis = 240),
+        label = "detailTitleFade",
+    )
+    val titleInteractionSource = remember { MutableInteractionSource() }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        // Edge-to-edge hero backdrop + bottom-left title logo
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(heroHeight)
+                .background(HomeBackground),
+        ) {
+            if (isPlayingTrailer && hasYoutubeTrailer) {
+                YouTubeTrailerWebView(
+                    videoId = trailer!!.id,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 8.dp, end = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        onClick = {
+                            val intent = Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://www.youtube.com/watch?v=${trailer.id}"),
+                            )
+                            runCatching { context.startActivity(intent) }
+                        },
+                        shape = CircleShape,
+                        color = Color(0xCC12141B),
+                        border = BorderStroke(1.dp, DetailButtonBorder),
+                    ) {
+                        Text(
+                            text = stringResource(AMMR.strings.detail_open_youtube),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                    Surface(
+                        onClick = onToggleTrailerPlay,
+                        shape = CircleShape,
+                        color = Color(0xCC12141B),
+                        border = BorderStroke(1.dp, DetailButtonBorder),
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = MaterialSymbols.Rounded.Close,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            } else {
+                AsyncImage(
+                    model = backdropRequest,
+                    contentDescription = anime.title,
+                    contentScale = ContentScale.Crop,
+                    alignment = BiasAlignment(0f, -0.50f),
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to HomeBackground.copy(alpha = 0.28f),
+                                    0.36f to Color.Transparent,
+                                    0.66f to HomeBackground.copy(alpha = 0.72f),
+                                    0.90f to HomeBackground.copy(alpha = 0.96f),
+                                    1.0f to HomeBackground,
+                                ),
+                            ),
+                        ),
+                )
+
+                if (hasYoutubeTrailer) {
+                    Surface(
+                        onClick = onToggleTrailerPlay,
+                        shape = CircleShape,
+                        color = Color(0x9914161D),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .statusBarsPadding()
+                            .padding(top = 10.dp, end = 16.dp)
+                            .height(34.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) {
+                            Icon(
+                                imageVector = MaterialSymbols.RoundedFilled.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(AMMR.strings.detail_play_trailer),
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+
+                // Bottom-left anime logo with tap-to-toggle text fade
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clickable(
+                            enabled = canShowLogo,
+                            interactionSource = titleInteractionSource,
+                            indication = null,
+                        ) {
+                            showTextTitle = !showTextTitle
+                        },
+                    contentAlignment = Alignment.BottomStart,
+                ) {
+                    Text(
+                        text = anime.title,
+                        color = Color.White,
+                        fontSize = if (isWide) 28.sp else 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = if (isWide) 33.sp else 29.sp,
+                        maxLines = if (showTextTitle) 3 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.alpha(textAlpha),
+                    )
+
+                    if (logoUrl != null && !logoFailed) {
+                        val logoRequest = remember(logoUrl, context) {
+                            ImageRequest.Builder(context)
+                                .data(logoUrl)
+                                .memoryCacheKey(logoUrl)
+                                .diskCacheKey(logoUrl)
+                                .memoryCachePolicy(CachePolicy.ENABLED)
+                                .diskCachePolicy(CachePolicy.ENABLED)
+                                .allowHardware(true)
+                                .crossfade(false)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = logoRequest,
+                            contentDescription = anime.title,
+                            contentScale = ContentScale.Fit,
+                            alignment = Alignment.BottomStart,
+                            onSuccess = { logoReady = true },
+                            onError = { logoFailed = true },
+                            modifier = Modifier
+                                .widthIn(max = if (isWide) 300.dp else 235.dp)
+                                .heightIn(min = 42.dp, max = if (isWide) 120.dp else 102.dp)
+                                .alpha(logoAlpha),
+                        )
+                    }
+                }
+            }
+
+            // Circular frosted back button
+            Surface(
+                onClick = onBack,
+                shape = CircleShape,
+                color = Color(0x9914161D),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, top = 10.dp)
+                    .size(38.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = MaterialSymbols.AutoMirroredRounded.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Metadata capsule pills row (Score, Year, Episodes, Format, Genres)
+        val totalEps = state.totalEpisodeCount
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            anime.averageScore?.let { score ->
+                val formatted = remember(score) {
+                    String.format(Locale.US, "%.1f", score / 10.0)
+                }
+                DetailMetaPill {
+                    Icon(
+                        imageVector = MaterialSymbols.RoundedFilled.FilledStar,
+                        contentDescription = null,
+                        tint = Color(0xFFFFCA28),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = formatted,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            anime.year?.let { yr ->
+                DetailMetaPill {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.CalendarMonth,
+                        contentDescription = null,
+                        tint = Color(0xFF9EA2AE),
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = yr.toString(),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            if (totalEps > 0) {
+                DetailMetaPill {
+                    Text(
+                        text = "$totalEps Episodes",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            anime.format?.let { fmt ->
+                DetailMetaPill {
+                    Text(
+                        text = formatShortMediaType(fmt),
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            anime.genres.take(4).forEach { genre ->
+                DetailMetaPill {
+                    Text(
+                        text = genre,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        // Expandable synopsis + More/Less toggle
+        val cleanSynopsis = remember(anime.description) {
+            anime.description
+                .replace(Regex("<[^>]*>"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+        if (cleanSynopsis.isNotBlank()) {
+            var isExpanded by remember(anime.id) { mutableStateOf(false) }
+            var hasOverflow by remember(anime.id, cleanSynopsis) { mutableStateOf(false) }
+            Spacer(modifier = Modifier.height(14.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+            ) {
+                Text(
+                    text = cleanSynopsis,
+                    color = Color(0xFFE0E2EC),
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    maxLines = if (isExpanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (!isExpanded) hasOverflow = result.hasVisualOverflow
+                    },
+                )
+                if (hasOverflow || isExpanded) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isExpanded) "Less" else "More",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable { isExpanded = !isExpanded },
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Full-width white pill "Watch now" CTA button
+        val isAutoStreaming = state.autoStreamingEpisode != null
+        val ctaLabel = if (state.hasWatchProgress) {
+            "Continue S${state.continueSeasonNumber} · E${state.continueEpisodeNumber}"
+        } else {
+            "Watch now"
+        }
+        Button(
+            onClick = onWatch,
+            enabled = !isAutoStreaming,
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color.White,
+                contentColor = HomeBackground,
+                disabledContainerColor = Color.White.copy(alpha = 0.72f),
+                disabledContentColor = HomeBackground,
+            ),
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 0.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .height(50.dp),
+        ) {
+            if (isAutoStreaming) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = HomeBackground,
+                )
+            } else {
+                Icon(
+                    imageVector = MaterialSymbols.RoundedFilled.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = ctaLabel,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Centered 5-circle action icons row: Bell, Share, AL, MAL, Star
+        val inWatchlist = state.isInWatchlist()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DetailCircleAction(
+                highlighted = inWatchlist,
+                enabled = !state.isWatchlistLoading,
+                onClick = onToggleWatchlist,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_detail_bell),
+                    contentDescription = "Notify",
+                    tint = Color.White,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            DetailCircleAction(
+                onClick = {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, anime.title)
+                        putExtra(Intent.EXTRA_TEXT, "${anime.title}\nhttps://anilist.co/anime/${anime.id}")
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, anime.title))
+                    }
+                },
+            ) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Share,
+                    contentDescription = "Share",
+                    tint = Color.White,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            DetailCircleAction(
+                onClick = {
+                    val uri = Uri.parse("https://anilist.co/anime/${anime.id}")
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                },
+            ) {
+                Text(
+                    text = "AL",
+                    color = Color(0xFF02A9FF),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            }
+
+            DetailCircleAction(
+                onClick = {
+                    val url = if (anime.idMal != null) {
+                        "https://myanimelist.net/anime/${anime.idMal}"
+                    } else {
+                        "https://myanimelist.net/anime.php?q=${Uri.encode(anime.title)}"
+                    }
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                },
+            ) {
+                Text(
+                    text = "MAL",
+                    color = Color(0xFF6B8FD4),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp,
+                )
+            }
+
+            DetailCircleAction(
+                highlighted = inWatchlist,
+                enabled = !state.isWatchlistLoading,
+                onClick = onToggleWatchlist,
+            ) {
+                if (state.isWatchlistLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (inWatchlist) {
+                            MaterialSymbols.RoundedFilled.FilledStar
+                        } else {
+                            MaterialSymbols.Rounded.Star
+                        },
+                        contentDescription = if (inWatchlist) {
+                            stringResource(AMMR.strings.home_in_watchlist)
+                        } else {
+                            stringResource(AMMR.strings.home_to_watch)
+                        },
+                        tint = if (inWatchlist) Color(0xFFFFCA28) else Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+    }
+}
+
+@Composable
+private fun DetailMetaPill(
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0xFF1A1C23),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun DetailCircleAction(
+    highlighted: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = Color(0xFF171820),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (highlighted) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.12f),
+        ),
+        modifier = Modifier.size(46.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            content()
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun YouTubeTrailerWebView(
+    videoId: String,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val webView = remember(videoId) {
+        WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(android.graphics.Color.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    return false
+                }
+            }
+        }
+    }
+
+    DisposableEffect(videoId) {
+        val embedHtml = """
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <style>
+                  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+                  iframe { width: 100%; height: 100%; border: 0; }
+                </style>
+              </head>
+              <body>
+                <iframe
+                  src="https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
+                  allow="autoplay; encrypted-media; picture-in-picture"
+                  allowfullscreen>
+                </iframe>
+              </body>
+            </html>
+        """.trimIndent()
+        webView.loadDataWithBaseURL(
+            "https://www.youtube.com",
+            embedHtml,
+            "text/html",
+            "UTF-8",
+            null,
+        )
+        onDispose {
+            webView.stopLoading()
+            webView.destroy()
+        }
+    }
+
+    AndroidView(
+        factory = { webView },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun KurosawDetailTabBar(
+    selectedTab: DetailTab,
+    episodeCount: Int,
+    relationCount: Int,
+    onSelectTab: (DetailTab) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            DetailTabHeaderItem(
+                selected = selectedTab == DetailTab.EPISODES,
+                icon = { tint ->
+                    Icon(
+                        imageVector = MaterialSymbols.AutoMirroredRounded.FormatListBulleted,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(17.dp),
+                    )
+                },
+                label = stringResource(AMMR.strings.detail_tab_episodes),
+                count = episodeCount.takeIf { it > 0 },
+                onClick = { onSelectTab(DetailTab.EPISODES) },
+            )
+            DetailTabHeaderItem(
+                selected = selectedTab == DetailTab.OVERVIEW,
+                icon = { tint ->
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Info,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(17.dp),
+                    )
+                },
+                label = stringResource(AMMR.strings.detail_tab_details),
+                count = null,
+                onClick = { onSelectTab(DetailTab.OVERVIEW) },
+            )
+            DetailTabHeaderItem(
+                selected = selectedTab == DetailTab.RELATIONS,
+                icon = { tint ->
+                    Icon(
+                        imageVector = MaterialSymbols.RoundedFilled.Layers,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(17.dp),
+                    )
+                },
+                label = "Related",
+                count = relationCount.takeIf { it > 0 },
+                onClick = { onSelectTab(DetailTab.RELATIONS) },
+            )
+        }
+        HorizontalDivider(color = DetailDividerColor)
+    }
+}
+
+@Composable
+private fun DetailTabHeaderItem(
+    selected: Boolean,
+    icon: @Composable (Color) -> Unit,
+    label: String,
+    count: Int?,
+    onClick: () -> Unit,
+) {
+    val contentTint = if (selected) Color.White else HomeTextSecondary
+    Column(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(top = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(bottom = 10.dp),
+        ) {
+            icon(contentTint)
+            Text(
+                text = label,
+                color = contentTint,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            )
+            if (count != null) {
+                Text(
+                    text = count.toString(),
+                    color = Color(0xFF7D818E),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .height(2.dp)
+                .width(if (count != null) 94.dp else 72.dp)
+                .background(if (selected) Color.White else Color.Transparent),
+        )
+    }
+}
+
+@Composable
+private fun EpisodesFilterControlsRow(
+    sortNewestFirst: Boolean,
+    episodeCount: Int,
+    isMovie: Boolean,
+    onToggleSort: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            onClick = onToggleSort,
+            shape = CircleShape,
+            color = Color(0xFF171820),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_detail_sort),
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = if (sortNewestFirst) "Newest" else "Oldest",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        Surface(
+            shape = CircleShape,
+            color = Color(0xFF171820),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        ) {
+            val countLabel = if (isMovie && episodeCount == 1) {
+                "1 Movie"
+            } else if (episodeCount == 1) {
+                "1 Episode"
+            } else {
+                "$episodeCount Episodes"
+            }
+            Text(
+                text = countLabel,
+                color = Color(0xFFB3B7C3),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KurosawOverviewSection(
+    anime: HomeAnilistAnime,
+    detail: AnilistMediaDetail?,
+    isWide: Boolean,
+) {
+    val airedText = remember(anime, detail) { buildAiredDateString(anime, detail) }
+    val seasonText = remember(anime) { buildSeasonString(anime) }
+    val rows = remember(anime, detail, airedText, seasonText) {
+        listOfNotNull(
+            "Type" to formatMediaType(anime.format),
+            anime.episodes?.let { "Episodes" to it.toString() },
+            anime.genres.takeIf { it.isNotEmpty() }?.let { "Genres" to it.joinToString(", ") },
+            airedText?.let { "Aired" to it },
+            anime.status?.let { "Status" to formatMediaStatus(it) },
+            seasonText?.let { "Season" to it },
+            anime.studio?.let { "Studios" to it },
+        )
+    }
+
+    if (isWide) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+        ) {
+            DetailsColumnBlock(rows = rows, modifier = Modifier.weight(0.38f))
+            DescriptionBlock(description = anime.description, modifier = Modifier.weight(0.62f))
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            DetailsColumnBlock(rows = rows, modifier = Modifier.fillMaxWidth())
+            DescriptionBlock(description = anime.description, modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun DetailsColumnBlock(
+    rows: List<Pair<String, String>>,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier) {
+        Text(
+            text = stringResource(AMMR.strings.detail_tab_details),
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            rows.forEach { (label, value) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        text = label,
+                        color = HomeTextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.width(88.dp),
+                    )
+                    Text(
+                        text = value,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DescriptionBlock(
+    description: String,
+    modifier: Modifier = Modifier,
+) {
+    val cleanText = remember(description) {
+        description
+            .replace(Regex("<[^>]*>"), " ")
+            .replace(Regex("[ \\t]+"), " ")
+            .trim()
+            .ifBlank { "No description available." }
+    }
+    Column(modifier = modifier) {
+        Text(
+            text = stringResource(AMMR.strings.detail_description),
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = cleanText,
+            color = Color(0xFFD2D6E0),
+            fontSize = 13.sp,
+            lineHeight = 20.sp,
+        )
+    }
+}
+
+@Composable
+private fun KurosawSeasonsSelectorRow(
+    seasons: List<AnilistSeasonEntry>,
+    selectedSeasonIndex: Int,
+    onSelectSeason: (Int) -> Unit,
+) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(
+            items = seasons.indices.toList(),
+            key = { idx -> "season_chip_$idx" },
+        ) { index ->
+            val season = seasons[index]
+            val selected = index == selectedSeasonIndex
+            Surface(
+                onClick = { onSelectSeason(index) },
+                shape = DetailButtonShape,
+                color = if (selected) Color.White else KurosawSurfaceBg,
+                border = BorderStroke(1.dp, if (selected) Color.White else DetailButtonBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "Season ${season.seasonNumber}",
+                        color = if (selected) HomeBackground else Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "${season.episodeCount} Episodes",
+                        color = if (selected) HomeBackground.copy(alpha = 0.72f) else HomeTextSecondary,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KurosawEpisodeRowCard(
+    episode: DetailEpisodeUi,
+    anime: HomeAnilistAnime,
+    seasonNumber: Int,
+    isSelected: Boolean,
+    isStreaming: Boolean,
+    anyStreaming: Boolean,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val thumbRequest = remember(episode.thumbnail, context) {
+        ImageRequest.Builder(context)
+            .data(episode.thumbnail)
+            .memoryCacheKey(episode.thumbnail)
+            .diskCacheKey(episode.thumbnail)
+            .allowHardware(true)
+            .crossfade(false)
+            .build()
+    }
+    val displayTitle = remember(episode, anime.format) {
+        if (anime.format == "MOVIE" && episode.title.equals("Episode 1", ignoreCase = true)) {
+            "Movie 1"
+        } else if (episode.title.equals("Episode ${episode.number}", ignoreCase = true)) {
+            episode.title
+        } else {
+            "${episode.number}. ${episode.title}"
+        }
+    }
+    val subMeta = remember(anime.year, anime.studio, seasonNumber, episode.number, anime.format) {
+        if (anime.format == "MOVIE") {
+            listOfNotNull(anime.studio, anime.year?.toString()).joinToString(" · ")
+        } else {
+            listOfNotNull("S$seasonNumber · Ep ${episode.number}", anime.year?.toString()).joinToString(" · ")
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 7.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = !anyStreaming, onClick = onClick)
+            .background(if (isSelected) Color(0xFF171922) else Color.Transparent)
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .width(148.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF12141B)),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = thumbRequest,
+                contentDescription = episode.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.22f)),
+            )
+
+            // Top-left Episode badge
+            Surface(
+                shape = CircleShape,
+                color = Color(0xBA0C0D11),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp),
+            ) {
+                Text(
+                    text = "Episode ${episode.number}",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+
+            // Bottom-right duration badge
+            episode.durationText?.let { dur ->
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = Color(0xCC0C0D11),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = dur,
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            if (isStreaming) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.68f),
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White,
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = displayTitle,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val epDesc = episode.description?.takeIf { it.isNotBlank() }
+                ?: anime.description.replace(Regex("<[^>]*>"), " ").replace(Regex("\\s+"), " ").trim()
+            if (epDesc.isNotBlank()) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = epDesc,
+                    color = Color(0xFF9EA2AE),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (subMeta.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = subMeta,
+                    color = Color(0xFF7B7F8C),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private fun formatShortMediaType(format: String): String = when (format) {
+    "TV" -> "TV"
+    "TV_SHORT" -> "TV Short"
+    "MOVIE" -> "Movie"
+    "SPECIAL" -> "Special"
+    "OVA" -> "OVA"
+    "ONA" -> "ONA"
+    "MUSIC" -> "Music"
+    else -> format
+}
+
+@Composable
+private fun KurosawRelationTile(
+    entry: AnilistRelationEntry,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val label = remember(entry.relationType) {
+        entry.relationType
+            .lowercase()
+            .replace('_', ' ')
+            .replaceFirstChar { it.uppercase() }
+    }
+
+    KurosawPosterCard(
+        anime = entry.anime,
+        onClick = onClick,
+        modifier = modifier,
+        topEndOverlay = {
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = Color(0xCC0C0D11),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        },
+    )
+}
+
+private fun formatMediaType(format: String?): String = when (format) {
+    "TV" -> "TV Show"
+    "TV_SHORT" -> "TV Short"
+    "MOVIE" -> "Movie"
+    "SPECIAL" -> "Special"
+    "OVA" -> "OVA"
+    "ONA" -> "ONA"
+    "MUSIC" -> "Music"
+    else -> format ?: "Anime"
+}
+
+private fun formatMediaStatus(status: String): String = when (status) {
+    "FINISHED" -> "Finished Airing"
+    "RELEASING" -> "Currently Airing"
+    "NOT_YET_RELEASED" -> "Not Yet Aired"
+    "CANCELLED" -> "Cancelled"
+    "HIATUS" -> "On Hiatus"
+    else -> status
+}
+
+private fun buildSeasonString(anime: HomeAnilistAnime): String? {
+    val season = anime.season?.lowercase()?.replaceFirstChar { it.uppercase() }
+    val year = anime.year?.toString()
+    return listOfNotNull(season, year).joinToString(" ").takeIf { it.isNotBlank() }
+}
+
+private fun buildAiredDateString(
+    anime: HomeAnilistAnime,
+    detail: AnilistMediaDetail?,
+): String? {
+    val start = formatFuzzyDate(anime.year, anime.startMonth, anime.startDay) ?: return null
+    val end = formatFuzzyDate(detail?.endYear, detail?.endMonth, detail?.endDay)
+    return if (end != null && end != start) "$start to $end" else start
+}
+
+private fun formatFuzzyDate(year: Int?, month: Int?, day: Int?): String? {
+    if (year == null) return null
+    val monthNames = arrayOf(
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    )
+    val monthLabel = month?.takeIf { it in 1..12 }?.let { monthNames[it - 1] }
+    return when {
+        monthLabel != null && day != null -> "$monthLabel $day, $year"
+        monthLabel != null -> "$monthLabel $year"
+        else -> year.toString()
+    }
+}

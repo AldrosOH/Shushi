@@ -1,0 +1,169 @@
+package eu.kanade.tachiyomi.ui.browse
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import cafe.adriel.voyager.navigator.LocalNavigator
+import cafe.adriel.voyager.navigator.currentOrThrow
+import dev.zacsweers.metrox.viewmodel.metroViewModel
+import eu.kanade.presentation.browse.ExtensionScreen
+import eu.kanade.presentation.browse.SourceOptionsDialog
+import eu.kanade.presentation.browse.SourcesScreen
+import eu.kanade.presentation.util.Screen
+import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
+import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
+import eu.kanade.tachiyomi.extension.model.Extension
+import eu.kanade.tachiyomi.ui.browse.extension.ExtensionsViewModel
+import eu.kanade.tachiyomi.ui.browse.extension.details.ExtensionDetailsScreen
+import eu.kanade.tachiyomi.ui.browse.source.SourcesViewModel
+import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
+import eu.kanade.tachiyomi.ui.main.MainActivity
+import eu.kanade.tachiyomi.ui.webview.WebViewScreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import tachiyomi.presentation.core.util.collectAsState
+import kotlin.math.abs
+
+class BrowseScreen(
+    private val initialToExtensions: Boolean = false,
+) : Screen() {
+
+    @Composable
+    override fun Content() {
+        val context = LocalContext.current
+        val navigator = LocalNavigator.currentOrThrow
+        val sourcesViewModel = metroViewModel<SourcesViewModel>()
+        val sourcesState by sourcesViewModel.state.collectAsStateWithLifecycle()
+        val updateCount by sourcesViewModel.sourcePreferences.extensionUpdatesCount.collectAsState()
+
+        val extensionViewModel = metroViewModel<ExtensionsViewModel>()
+        val extensionsState by extensionViewModel.state.collectAsStateWithLifecycle()
+
+        var inExtensionsScreen by rememberSaveable { mutableStateOf(initialToExtensions) }
+        val animationDuration = 300
+        val animationEasing = FastOutSlowInEasing
+
+        val alpha by animateFloatAsState(
+            targetValue = if (!inExtensionsScreen) 1f else -1f,
+            animationSpec = tween(durationMillis = animationDuration),
+            label = "browse_alpha",
+        )
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            AnimatedVisibility(
+                visible = !inExtensionsScreen,
+                modifier = Modifier.fillMaxSize(),
+                enter = slideInHorizontally(
+                    initialOffsetX = { -200 },
+                    animationSpec = tween(durationMillis = animationDuration, easing = animationEasing),
+                ),
+                exit = slideOutHorizontally(
+                    targetOffsetX = { -200 },
+                    animationSpec = tween(durationMillis = animationDuration, easing = animationEasing),
+                ),
+            ) {
+                SourcesScreen(
+                    state = sourcesState,
+                    onClickItem = { source, listing ->
+                        navigator.push(BrowseSourceScreen(source.id, listing.query))
+                    },
+                    onClickPin = sourcesViewModel::togglePin,
+                    onLongClickItem = sourcesViewModel::showSourceDialog,
+                    toExtensionsScreen = { inExtensionsScreen = true },
+                    updateCount = updateCount,
+                    navigateUp = navigator::pop,
+                    modifier = Modifier.alpha(alpha.coerceAtLeast(0f)),
+                )
+            }
+
+            AnimatedVisibility(
+                visible = inExtensionsScreen,
+                modifier = Modifier.fillMaxSize(),
+                enter = slideInHorizontally(
+                    initialOffsetX = { 200 },
+                    animationSpec = tween(durationMillis = animationDuration, easing = animationEasing),
+                ),
+                exit = slideOutHorizontally(
+                    targetOffsetX = { 200 },
+                    animationSpec = tween(durationMillis = animationDuration, easing = animationEasing),
+                ),
+            ) {
+                ExtensionScreen(
+                    state = extensionsState,
+                    searchQuery = extensionsState.searchQuery,
+                    onLongClickItem = { extension ->
+                        when (extension) {
+                            is Extension.Available -> extensionViewModel.installExtension(extension)
+                            is Extension.Installed -> extensionViewModel.uninstallExtension(extension)
+                        }
+                    },
+                    onClickItemCancel = extensionViewModel::cancelInstallUpdateExtension,
+                    onClickUpdateAll = extensionViewModel::updateAllExtensions,
+                    onOpenWebView = { extension ->
+                        extension.sources.getOrNull(0)?.let {
+                            navigator.push(WebViewScreen(url = it.baseUrl, initialTitle = it.name, sourceId = it.id))
+                        }
+                    },
+                    onInstallExtension = extensionViewModel::installExtension,
+                    onOpenExtension = { navigator.push(ExtensionDetailsScreen(it.pkgName)) },
+                    onTrustExtension = extensionViewModel::trustExtension,
+                    onUninstallExtension = extensionViewModel::uninstallExtension,
+                    onUpdateExtension = extensionViewModel::updateExtension,
+                    onRefresh = extensionViewModel::findAvailableExtensions,
+                    toSourcesScreen = {
+                        if (initialToExtensions) {
+                            navigator.pop()
+                        } else {
+                            inExtensionsScreen = false
+                        }
+                    },
+                    onChangeSearchQuery = extensionViewModel::search,
+                    modifier = Modifier.alpha(abs(alpha.coerceAtMost(0f))),
+                )
+            }
+        }
+
+        sourcesState.dialog?.let { dialog ->
+            val source = dialog.source
+            SourceOptionsDialog(
+                source = source,
+                onClickPin = {
+                    sourcesViewModel.togglePin(source)
+                    sourcesViewModel.closeDialog()
+                },
+                onClickDisable = {
+                    sourcesViewModel.toggleSource(source)
+                    sourcesViewModel.closeDialog()
+                },
+                onClickUninstall = {
+                    val ext = dialog.extension ?: return@SourceOptionsDialog
+                    sourcesViewModel.uninstallExtension(ext)
+                    sourcesViewModel.closeDialog()
+                },
+                onDismiss = sourcesViewModel::closeDialog,
+            )
+        }
+
+        LaunchedEffect(Unit) {
+            with(DiscordRPCService) {
+                discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, DiscordScreen.BROWSE) }
+            }
+            (context as? MainActivity)?.ready = true
+        }
+    }
+}

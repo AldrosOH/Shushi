@@ -1,0 +1,1418 @@
+package eu.kanade.tachiyomi.data.track.anilist
+
+import androidx.compose.runtime.Immutable
+import com.apollographql.apollo.ApolloClient
+import com.apollographql.apollo.api.Optional
+import com.apollographql.apollo.network.okHttpClient
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.awaitSuccess
+import eu.kanade.tachiyomi.network.dataOrElse
+import eu.kanade.tachiyomi.network.interceptor.rateLimit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import mihon.graphql.anilist.AniListDailyAiringQuery
+import mihon.graphql.anilist.AniListExploreCatalogQuery
+import mihon.graphql.anilist.AniListHomeFeedQuery
+import mihon.graphql.anilist.AniListHomeSearchQuery
+import mihon.graphql.anilist.AniListMediaDetailQuery
+import mihon.graphql.anilist.AniListPopularPageQuery
+import mihon.graphql.anilist.AniListSeasonChainQuery
+import mihon.graphql.anilist.AniListStudioCatalogQuery
+import mihon.graphql.anilist.AniListTopMediaSectionQuery
+import mihon.graphql.anilist.fragment.HomeMediaFragment
+import mihon.graphql.anilist.type.MediaFormat
+import mihon.graphql.anilist.type.MediaRelation
+import mihon.graphql.anilist.type.MediaSeason
+import mihon.graphql.anilist.type.MediaSort
+import mihon.graphql.anilist.type.MediaStatus
+import mihon.graphql.anilist.type.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
+import java.util.Calendar
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.minutes
+
+enum class HomeTopPeriod(val label: String) {
+    DAILY("Daily"),
+    WEEKLY("Weekly"),
+    MONTHLY("Monthly"),
+    ALL_TIME("All Time"),
+}
+
+enum class HomeTopGenre(val label: String, val anilistGenre: String) {
+    ROMANCE("Romance", "Romance"),
+    ACTION("Action", "Action"),
+    COMEDY("Comedy", "Comedy"),
+    FANTASY("Fantasy", "Fantasy"),
+    DRAMA("Drama", "Drama"),
+    SCI_FI("Sci-Fi", "Sci-Fi"),
+    SUPERNATURAL("Supernatural", "Supernatural"),
+}
+
+enum class HomeGenreSource(val label: String) {
+    MAL("MAL"),
+    ANILIST("AniList"),
+}
+
+enum class ExploreSortOption(
+    val label: String,
+    val sorts: List<MediaSort>,
+) {
+    POPULARITY("Popularity", listOf(MediaSort.POPULARITY_DESC)),
+    SCORE("Score", listOf(MediaSort.SCORE_DESC)),
+    TRENDING("Trending", listOf(MediaSort.TRENDING_DESC, MediaSort.POPULARITY_DESC)),
+    NEWEST("Newest", listOf(MediaSort.START_DATE_DESC)),
+    FAVOURITES("Favorites", listOf(MediaSort.FAVOURITES_DESC)),
+}
+
+@Immutable
+data class ExploreCatalogFilter(
+    val searchQuery: String = "",
+    val yearFrom: String = "",
+    val yearTo: String = "",
+    val season: String? = null,
+    val genres: Set<String> = emptySet(),
+    val studio: String? = null,
+    val formats: Set<String> = emptySet(),
+    val statuses: Set<String> = emptySet(),
+    val sort: ExploreSortOption = ExploreSortOption.POPULARITY,
+) {
+    fun activeFilterCount(): Int {
+        var count = 0
+        if (yearFrom.length == 4 || yearTo.length == 4) count++
+        if (season != null) count++
+        count += genres.size
+        if (!studio.isNullOrBlank()) count++
+        count += formats.size
+        count += statuses.size
+        return count
+    }
+}
+
+@Immutable
+data class ExploreCatalogPage(
+    val items: List<HomeAnilistAnime> = emptyList(),
+    val hasNextPage: Boolean = false,
+)
+
+@Immutable
+data class HomeAnilistAnime(
+    val id: Int,
+    val idMal: Int?,
+    val title: String,
+    val romajiTitle: String?,
+    val englishTitle: String?,
+    val nativeTitle: String?,
+    val bannerImage: String?,
+    val coverImage: String?,
+    val description: String,
+    val year: Int?,
+    val season: String? = null,
+    val startMonth: Int? = null,
+    val startDay: Int? = null,
+    val studio: String? = null,
+    val genres: List<String>,
+    val durationMinutes: Int?,
+    val episodes: Int?,
+    val averageScore: Int?,
+    val format: String?,
+    val status: String?,
+) {
+    fun searchTitles(): List<String> {
+        return listOfNotNull(englishTitle, romajiTitle, title)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    fun isInNormalizedWatchlist(watchlistNormalizedTitles: Set<String>): Boolean {
+        if (watchlistNormalizedTitles.isEmpty()) return false
+        return searchTitles().any { normalizeAnimeTitle(it) in watchlistNormalizedTitles }
+    }
+}
+
+private val NORM_BRACKETS_REGEX = Regex("\\([^)]*\\)|\\[[^]]*]")
+private val NORM_NON_ALNUM_REGEX = Regex("[^a-z0-9\\s]")
+private val NORM_WHITESPACE_REGEX = Regex("\\s+")
+
+fun normalizeAnimeTitle(raw: String): String {
+    return raw
+        .lowercase()
+        .replace(NORM_BRACKETS_REGEX, " ")
+        .replace(NORM_NON_ALNUM_REGEX, " ")
+        .replace(NORM_WHITESPACE_REGEX, " ")
+        .trim()
+}
+
+@Immutable
+data class HomeAnilistFeed(
+    val trending: List<HomeAnilistAnime> = emptyList(),
+    val specialForYou: List<HomeAnilistAnime> = emptyList(),
+    val popular: List<HomeAnilistAnime> = emptyList(),
+    val popularHasNextPage: Boolean = true,
+)
+
+@Immutable
+data class AnilistStreamingEpisode(
+    val number: Int,
+    val title: String,
+    val thumbnail: String?,
+    val site: String?,
+)
+
+@Immutable
+data class KitsuEpisodeMeta(
+    val number: Int,
+    val title: String,
+    val thumbnail: String?,
+    val durationMinutes: Int?,
+    val synopsis: String?,
+)
+
+@Immutable
+data class AnilistRelationEntry(
+    val relationType: String,
+    val anime: HomeAnilistAnime,
+)
+
+@Immutable
+data class AnilistSeasonEntry(
+    val seasonNumber: Int,
+    val anime: HomeAnilistAnime,
+    val episodeCount: Int,
+)
+
+@Immutable
+data class AnilistTrailer(
+    val id: String,
+    val site: String,
+    val thumbnail: String?,
+)
+
+@Immutable
+data class TaizenHeroAssets(
+    val logoUrl: String? = null,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null,
+)
+
+@Immutable
+data class AnilistMediaDetail(
+    val anime: HomeAnilistAnime,
+    val endYear: Int?,
+    val endMonth: Int?,
+    val endDay: Int?,
+    val popularity: Int?,
+    val favourites: Int?,
+    val sourceMaterial: String?,
+    val countryOfOrigin: String?,
+    val synonyms: List<String>,
+    val trailer: AnilistTrailer? = null,
+    val nextAiringEpisode: Int?,
+    val streamingEpisodes: List<AnilistStreamingEpisode>,
+    val relations: List<AnilistRelationEntry>,
+    val recommendations: List<HomeAnilistAnime>,
+)
+
+@Inject
+@SingleIn(AppScope::class)
+class AnilistDiscoveryRepository(
+    networkHelper: NetworkHelper,
+    private val json: Json,
+) {
+    private val publicClient = networkHelper.client.newBuilder()
+        .rateLimit(permits = 25, period = 1.minutes)
+        .build()
+
+    private val kitsuClient = networkHelper.client
+
+    private val graphQlClient by lazy {
+        ApolloClient.Builder()
+            .serverUrl("https://graphql.anilist.co")
+            .okHttpClient(publicClient)
+            .dispatcher(Dispatchers.IO)
+            .httpExposeErrorBody(true)
+            .build()
+    }
+
+    private val cacheMutex = Mutex()
+    private var feedCache: HomeAnilistFeed? = null
+    private val detailCache = mutableMapOf<Int, AnilistMediaDetail>()
+    private val kitsuEpisodesCache = ConcurrentHashMap<Int, List<KitsuEpisodeMeta>>()
+    private val seasonChainNodeCache =
+        ConcurrentHashMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>()
+    private val taizenLogoCache = ConcurrentHashMap<Int, String>()
+    private val taizenLogoMissIds = ConcurrentHashMap.newKeySet<Int>()
+    private val taizenHeroAssetsCache = ConcurrentHashMap<Int, TaizenHeroAssets>()
+    private val topSectionCache = ConcurrentHashMap<Pair<Boolean, HomeTopPeriod>, List<HomeAnilistAnime>>()
+    private val topGenreCache = ConcurrentHashMap<Pair<HomeTopGenre, HomeGenreSource>, List<HomeAnilistAnime>>()
+
+    suspend fun getTopRankedSection(
+        isMovie: Boolean,
+        period: HomeTopPeriod,
+        forceRefresh: Boolean = false,
+    ): Result<List<HomeAnilistAnime>> = withContext(Dispatchers.IO) {
+        val cacheKey = isMovie to period
+        if (!forceRefresh) {
+            topSectionCache[cacheKey]?.let { return@withContext Result.success(it) }
+        }
+
+        try {
+            val items = if (!isMovie && period == HomeTopPeriod.DAILY) {
+                val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+                val response = graphQlClient.query(
+                    AniListDailyAiringQuery(
+                        airingAtGreater = nowSec - 36 * 3600,
+                        airingAtLesser = nowSec + 6 * 3600,
+                    ),
+                ).execute()
+                response.dataOrElse(
+                    errorLog = "AniList: Failed to load top daily animes",
+                    default = { emptyList() },
+                ) { data ->
+                    val allowedFormats = setOf("TV", "TV_SHORT", "ONA")
+                    val fromSchedules = data.schedules?.airingSchedules.orEmpty()
+                        .mapNotNull { sched ->
+                            val media = sched?.media ?: return@mapNotNull null
+                            if (media.type != MediaType.ANIME) return@mapNotNull null
+                            val frag = media.homeMediaFragment
+                            if (frag.isAdult == true) return@mapNotNull null
+                            val domain = frag.toDomain() ?: return@mapNotNull null
+                            if (domain.format !in allowedFormats) return@mapNotNull null
+                            (media.popularity ?: 0) to domain
+                        }
+                        .sortedByDescending { it.first }
+                        .map { it.second }
+                    val fallbackItems = data.fallback?.media.orEmpty().mapNotNull {
+                        it?.homeMediaFragment?.toDomain()
+                    }
+                    (fromSchedules + fallbackItems).distinctBy { it.id }.take(18)
+                }
+            } else {
+                val formats = if (isMovie) {
+                    listOf(MediaFormat.MOVIE)
+                } else {
+                    listOf(MediaFormat.TV, MediaFormat.TV_SHORT, MediaFormat.ONA)
+                }
+                val statuses = if (!isMovie && period == HomeTopPeriod.WEEKLY) {
+                    listOf(MediaStatus.RELEASING)
+                } else {
+                    null
+                }
+                val startGreater = when {
+                    !isMovie && period == HomeTopPeriod.MONTHLY -> fuzzyDateDaysFromNow(-150)
+                    isMovie && period == HomeTopPeriod.WEEKLY -> fuzzyDateDaysFromNow(-600)
+                    isMovie && period == HomeTopPeriod.MONTHLY -> fuzzyDateDaysFromNow(-1100)
+                    else -> null
+                }
+                val startLesser = when {
+                    !isMovie && period == HomeTopPeriod.MONTHLY -> fuzzyDateDaysFromNow(14)
+                    isMovie && (period == HomeTopPeriod.WEEKLY || period == HomeTopPeriod.MONTHLY) ->
+                        fuzzyDateDaysFromNow(7)
+                    else -> null
+                }
+                val sort = when {
+                    period == HomeTopPeriod.ALL_TIME -> listOf(MediaSort.SCORE_DESC, MediaSort.POPULARITY_DESC)
+                    period == HomeTopPeriod.MONTHLY -> listOf(MediaSort.POPULARITY_DESC, MediaSort.SCORE_DESC)
+                    else -> listOf(MediaSort.TRENDING_DESC, MediaSort.POPULARITY_DESC)
+                }
+
+                val response = graphQlClient.query(
+                    AniListTopMediaSectionQuery(
+                        formats = Optional.present(formats),
+                        statuses = Optional.presentIfNotNull(statuses),
+                        startDateGreater = Optional.presentIfNotNull(startGreater),
+                        startDateLesser = Optional.presentIfNotNull(startLesser),
+                        sort = sort,
+                        perPage = 18,
+                    ),
+                ).execute()
+                response.dataOrElse(
+                    errorLog = "AniList: Failed to load top section (isMovie=$isMovie, period=$period)",
+                    default = { emptyList() },
+                ) { data ->
+                    data.Page?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() }
+                }
+            }
+
+            if (items.isNotEmpty()) {
+                topSectionCache[cacheKey] = items
+            }
+            Result.success(items)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getTopGenreSection(
+        genre: HomeTopGenre,
+        source: HomeGenreSource,
+        forceRefresh: Boolean = false,
+    ): Result<List<HomeAnilistAnime>> = withContext(Dispatchers.IO) {
+        val cacheKey = genre to source
+        if (!forceRefresh) {
+            topGenreCache[cacheKey]?.let { return@withContext Result.success(it) }
+        }
+
+        try {
+            val sort = when (source) {
+                HomeGenreSource.MAL -> listOf(MediaSort.SCORE_DESC, MediaSort.FAVOURITES_DESC)
+                HomeGenreSource.ANILIST -> listOf(MediaSort.TRENDING_DESC, MediaSort.POPULARITY_DESC)
+            }
+            val response = graphQlClient.query(
+                AniListTopMediaSectionQuery(
+                    formats = Optional.present(listOf(MediaFormat.TV, MediaFormat.TV_SHORT, MediaFormat.ONA)),
+                    genres = Optional.present(listOf(genre.anilistGenre)),
+                    sort = sort,
+                    perPage = 20,
+                ),
+            ).execute()
+            val items = response.dataOrElse(
+                errorLog = "AniList: Failed to load top genre section ($genre, $source)",
+                default = { emptyList() },
+            ) { data ->
+                val raw = data.Page?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() }
+                if (source == HomeGenreSource.MAL) {
+                    raw.filter { it.idMal != null }.take(18)
+                } else {
+                    raw.take(18)
+                }
+            }
+            if (items.isNotEmpty()) {
+                topGenreCache[cacheKey] = items
+            }
+            Result.success(items)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun fuzzyDateDaysFromNow(daysOffset: Int): Int {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.add(Calendar.DAY_OF_YEAR, daysOffset)
+        val y = cal.get(Calendar.YEAR)
+        val m = cal.get(Calendar.MONTH) + 1
+        val d = cal.get(Calendar.DAY_OF_MONTH)
+        return y * 10000 + m * 100 + d
+    }
+
+    suspend fun getHomeFeed(
+        forceRefresh: Boolean = false,
+    ): Result<HomeAnilistFeed> = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            cacheMutex.withLock { feedCache }?.let { cached ->
+                return@withContext Result.success(cached)
+            }
+        }
+
+        try {
+            val response = graphQlClient
+                .query(AniListHomeFeedQuery())
+                .execute()
+
+            val feed = response.dataOrElse(
+                errorLog = "AniList: Failed to load home feed",
+                default = { null },
+            ) { data ->
+                HomeAnilistFeed(
+                    trending = data.trending?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() },
+                    specialForYou = data.specialForYou?.media.orEmpty().mapNotNull {
+                        it?.homeMediaFragment?.toDomain()
+                    },
+                    popular = data.popular?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() },
+                    popularHasNextPage = data.popular?.pageInfo?.hasNextPage ?: false,
+                )
+            } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
+
+            cacheMutex.withLock {
+                feedCache = feed
+            }
+            Result.success(feed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun peekCachedTitleLogo(anilistId: Int): String? {
+        return taizenLogoCache[anilistId] ?: taizenHeroAssetsCache[anilistId]?.logoUrl
+    }
+
+    fun peekCachedHeroArtUrl(anilistId: Int): String? {
+        return taizenHeroAssetsCache[anilistId]?.let { it.posterUrl ?: it.backdropUrl }
+    }
+
+    suspend fun getAnimeTitleLogo(
+        anilistId: Int,
+        idMal: Int? = null,
+        forceRefresh: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            peekCachedTitleLogo(anilistId)?.let { return@withContext it }
+            if (anilistId in taizenLogoMissIds) return@withContext null
+        }
+
+        val logoUrl = try {
+            val query = if (idMal != null) {
+                "query { byId: anime(id: $anilistId) { logo } byMal: anime(idMal: $idMal) { logo } }"
+            } else {
+                "query { byId: anime(id: $anilistId) { logo } }"
+            }
+            val payload = buildJsonObject { put("query", query) }.toString()
+            val request = POST(
+                url = "https://taizen.moe/api/graphql",
+                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject
+            val byIdLogo = dataObj?.get("byId")
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject?.get("logo")
+                ?.takeIf { it !is JsonNull }
+                ?.jsonPrimitive?.content
+                ?.takeIf { it.isNotBlank() }
+            val byMalLogo = if (byIdLogo == null) {
+                dataObj?.get("byMal")
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonObject?.get("logo")
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            byIdLogo ?: byMalLogo
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+
+        if (logoUrl != null) {
+            taizenLogoCache[anilistId] = logoUrl
+            taizenLogoMissIds.remove(anilistId)
+        } else {
+            taizenLogoMissIds.add(anilistId)
+        }
+        logoUrl
+    }
+
+    suspend fun prefetchBatchTitleLogos(anilistIds: List<Int>): List<String> = withContext(Dispatchers.IO) {
+        val pending = anilistIds
+            .distinct()
+            .filter { id ->
+                peekCachedTitleLogo(id) == null && id !in taizenLogoMissIds
+            }
+        if (pending.isEmpty()) {
+            return@withContext anilistIds.mapNotNull(::peekCachedTitleLogo).distinct()
+        }
+
+        val discovered = mutableListOf<String>()
+        pending.chunked(20).forEach { chunk ->
+            try {
+                val query = buildString {
+                    append("query { ")
+                    chunk.forEachIndexed { idx, id ->
+                        append("m").append(idx).append(": anime(id: ").append(id).append(") { logo } ")
+                    }
+                    append("}")
+                }
+                val payload = buildJsonObject { put("query", query) }.toString()
+                val request = POST(
+                    url = "https://taizen.moe/api/graphql",
+                    body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+                )
+                val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+                val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonObject
+                chunk.forEachIndexed { idx, id ->
+                    val logo = dataObj?.get("m$idx")
+                        ?.takeIf { it !is JsonNull }
+                        ?.jsonObject?.get("logo")
+                        ?.takeIf { it !is JsonNull }
+                        ?.jsonPrimitive?.content
+                        ?.takeIf { it.isNotBlank() }
+                    if (logo != null) {
+                        taizenLogoCache[id] = logo
+                        taizenLogoMissIds.remove(id)
+                        discovered.add(logo)
+                    } else {
+                        taizenLogoMissIds.add(id)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Ignore batch failure so UI remains unaffected
+            }
+        }
+        (discovered + anilistIds.mapNotNull(::peekCachedTitleLogo)).distinct()
+    }
+
+    suspend fun getBatchHeroMediaAssets(
+        animes: List<HomeAnilistAnime>,
+        forceRefresh: Boolean = false,
+    ): Map<Int, TaizenHeroAssets> = withContext(Dispatchers.IO) {
+        if (animes.isEmpty()) return@withContext emptyMap()
+
+        val result = linkedMapOf<Int, TaizenHeroAssets>()
+        val missing = mutableListOf<HomeAnilistAnime>()
+        animes.forEach { anime ->
+            val cached = if (forceRefresh) null else taizenHeroAssetsCache[anime.id]
+            if (cached != null) {
+                result[anime.id] = cached
+            } else {
+                missing.add(anime)
+            }
+        }
+        if (missing.isEmpty()) return@withContext result
+
+        val selection = "{ logo art artwork { url type lang likes } externalIds { imdb } }"
+        val rawNodes = try {
+            val query = buildString {
+                append("query { ")
+                missing.forEachIndexed { idx, anime ->
+                    append(
+                        "a",
+                    ).append(idx).append(": anime(id: ").append(anime.id).append(") ").append(selection).append(' ')
+                    anime.idMal?.let { malId ->
+                        append(
+                            "b",
+                        ).append(idx).append(": anime(idMal: ").append(malId).append(") ").append(selection).append(' ')
+                    }
+                }
+                append("}")
+            }
+            val payload = buildJsonObject { put("query", query) }.toString()
+            val request = POST(
+                url = "https://taizen.moe/api/graphql",
+                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject
+
+            missing.mapIndexed { idx, anime ->
+                val byIdObj = dataObj?.get("a$idx")?.takeIf { it !is JsonNull }?.jsonObject
+                val byMalObj = dataObj?.get("b$idx")?.takeIf { it !is JsonNull }?.jsonObject
+                Triple(anime.id, byIdObj, byMalObj)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            missing.map { Triple(it.id, null, null) }
+        }
+
+        val resolvedList = coroutineScope {
+            rawNodes.map { (id, byIdObj, byMalObj) ->
+                async {
+                    val primary = byIdObj?.let(::parseTaizenHeroAssets)
+                    val secondary = byMalObj?.let(::parseTaizenHeroAssets)
+                    val baseLogo = primary?.logoUrl ?: secondary?.logoUrl
+                    var posterUrl = primary?.posterUrl ?: secondary?.posterUrl
+                    if (posterUrl == null) {
+                        val imdb = extractImdbId(byIdObj) ?: extractImdbId(byMalObj)
+                        if (imdb != null) {
+                            val candidate = "https://images.metahub.space/poster/large/$imdb/img"
+                            if (isImageUrlReachable(candidate)) {
+                                posterUrl = candidate
+                            }
+                        }
+                    }
+                    val backdropUrl = primary?.backdropUrl ?: secondary?.backdropUrl
+                    val assets = TaizenHeroAssets(
+                        logoUrl = baseLogo,
+                        posterUrl = posterUrl,
+                        backdropUrl = backdropUrl,
+                    )
+                    id to assets
+                }
+            }.awaitAll()
+        }
+
+        resolvedList.forEach { (id, assets) ->
+            taizenHeroAssetsCache[id] = assets
+            assets.logoUrl?.let { logo ->
+                taizenLogoCache[id] = logo
+                taizenLogoMissIds.remove(id)
+            }
+            result[id] = assets
+        }
+        result
+    }
+
+    private fun extractImdbId(obj: JsonObject?): String? {
+        return obj?.get("externalIds")
+            ?.takeIf { it !is JsonNull }
+            ?.jsonObject?.get("imdb")
+            ?.takeIf { it !is JsonNull }
+            ?.jsonPrimitive?.content
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun isImageUrlReachable(url: String): Boolean {
+        return try {
+            val req = Request.Builder().url(url).head().build()
+            kitsuClient.newCall(req).awaitSuccess().use { it.isSuccessful }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun parseTaizenHeroAssets(obj: JsonObject): TaizenHeroAssets {
+        val logo = obj["logo"]
+            ?.takeIf { it !is JsonNull }
+            ?.jsonPrimitive?.content
+            ?.takeIf { it.isNotBlank() }
+        val art = obj["art"]
+            ?.takeIf { it !is JsonNull }
+            ?.jsonPrimitive?.content
+            ?.takeIf { it.isNotBlank() }
+
+        val artworks = obj["artwork"]
+            ?.takeIf { it !is JsonNull }
+            ?.jsonArray
+            ?.mapNotNull { elem ->
+                val item = elem.jsonObject
+                val url = item["url"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val type = item["type"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+                val lang = item["lang"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                val likes = item["likes"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+                Triple(url, type, Pair(lang, likes))
+            }
+            .orEmpty()
+
+        val verticalPoster = artworks
+            .filter { it.second == "TVPOSTER" || it.second == "SEASONPOSTER" }
+            .sortedWith(
+                compareBy<Triple<String, String, Pair<String?, Int>>> { it.second != "TVPOSTER" }
+                    .thenBy {
+                        when (it.third.first) {
+                            null, "00" -> 0
+                            "en" -> 1
+                            else -> 2
+                        }
+                    }
+                    .thenByDescending { it.third.second },
+            )
+            .firstOrNull()
+            ?.first
+
+        val show4kBg = artworks
+            .filter { it.second == "SHOW4KBACKGROUND" }
+            .maxByOrNull { it.third.second }
+            ?.first
+        val showBg = artworks
+            .filter { it.second == "SHOWBACKGROUND" }
+            .maxByOrNull { it.third.second }
+            ?.first
+
+        // Strictly use high-res portrait posters (1000x1426 Fanart poster) instead of landscape banners
+        val posterUrl = verticalPoster
+        val backdropUrl = show4kBg ?: art ?: showBg
+
+        return TaizenHeroAssets(
+            logoUrl = logo,
+            posterUrl = posterUrl,
+            backdropUrl = backdropUrl,
+        )
+    }
+
+    suspend fun getPopularPage(
+        page: Int,
+        perPage: Int = 18,
+    ): Result<Pair<List<HomeAnilistAnime>, Boolean>> = withContext(Dispatchers.IO) {
+        try {
+            val response = graphQlClient
+                .query(AniListPopularPageQuery(page = page, perPage = perPage))
+                .execute()
+
+            val result = response.dataOrElse(
+                errorLog = "AniList: Failed to load popular page $page",
+                default = { null },
+            ) { data ->
+                val items = data.Page?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() }
+                val hasNext = data.Page?.pageInfo?.hasNextPage ?: false
+                items to hasNext
+            } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
+
+            Result.success(result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun searchAnime(
+        query: String,
+    ): Result<List<HomeAnilistAnime>> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@withContext Result.success(emptyList())
+
+        try {
+            val response = graphQlClient
+                .query(AniListHomeSearchQuery(search = trimmed))
+                .execute()
+
+            val items = response.dataOrElse(
+                errorLog = "AniList: Search failed",
+                default = { emptyList() },
+            ) { data ->
+                data.Page?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() }
+            }
+            Result.success(items)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getExploreCatalog(
+        filter: ExploreCatalogFilter,
+        page: Int,
+        perPage: Int = 18,
+    ): Result<ExploreCatalogPage> = withContext(Dispatchers.IO) {
+        try {
+            val fromYearInt = filter.yearFrom.trim().toIntOrNull()?.takeIf { it in 1940..2100 }
+            val toYearInt = filter.yearTo.trim().toIntOrNull()?.takeIf { it in 1940..2100 }
+            val startGreater = fromYearInt?.let { (it - 1) * 10000 + 1231 }
+            val startLesser = toYearInt?.let { (it + 1) * 10000 }
+            val mediaSeason = filter.season?.let { runCatching { MediaSeason.valueOf(it) }.getOrNull() }
+            val mediaFormats = filter.formats.mapNotNull {
+                runCatching { MediaFormat.valueOf(it) }.getOrNull()
+            }.takeIf { it.isNotEmpty() }
+            val mediaStatuses = filter.statuses.mapNotNull {
+                runCatching { MediaStatus.valueOf(it) }.getOrNull()
+            }.takeIf { it.isNotEmpty() }
+            val genreList = filter.genres.toList().takeIf { it.isNotEmpty() }
+            val searchStr = filter.searchQuery.trim().takeIf { it.isNotBlank() }
+            val studioQuery = filter.studio?.trim()?.takeIf { it.isNotBlank() }
+
+            if (studioQuery != null) {
+                val response = graphQlClient.query(
+                    AniListStudioCatalogQuery(
+                        studio = studioQuery,
+                        page = page,
+                        perPage = perPage.coerceAtMost(25),
+                        sort = filter.sort.sorts,
+                    ),
+                ).execute()
+
+                val pageData = response.dataOrElse(
+                    errorLog = "AniList: Failed studio explore query ($studioQuery)",
+                    default = { null },
+                ) { data ->
+                    val mediaConn = data.Studio?.media
+                    val hasNext = mediaConn?.pageInfo?.hasNextPage ?: false
+                    val mapped = mediaConn?.nodes.orEmpty()
+                        .mapNotNull { node ->
+                            if (node?.type != MediaType.ANIME) return@mapNotNull null
+                            if (node.homeMediaFragment.isAdult == true) return@mapNotNull null
+                            node.homeMediaFragment.toDomain()
+                        }
+                        .filter { anime ->
+                            matchesExploreFilterLocally(anime, filter, fromYearInt, toYearInt)
+                        }
+                    ExploreCatalogPage(items = mapped, hasNextPage = hasNext)
+                } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
+
+                return@withContext Result.success(pageData)
+            }
+
+            val response = graphQlClient.query(
+                AniListExploreCatalogQuery(
+                    page = page,
+                    perPage = perPage,
+                    search = Optional.presentIfNotNull(searchStr),
+                    season = Optional.presentIfNotNull(mediaSeason),
+                    startDateGreater = Optional.presentIfNotNull(startGreater),
+                    startDateLesser = Optional.presentIfNotNull(startLesser),
+                    genres = Optional.presentIfNotNull(genreList),
+                    formats = Optional.presentIfNotNull(mediaFormats),
+                    statuses = Optional.presentIfNotNull(mediaStatuses),
+                    sort = filter.sort.sorts,
+                ),
+            ).execute()
+
+            val pageData = response.dataOrElse(
+                errorLog = "AniList: Failed explore catalog query (page=$page)",
+                default = { null },
+            ) { data ->
+                val items = data.Page?.media.orEmpty().mapNotNull { it?.homeMediaFragment?.toDomain() }
+                val hasNext = data.Page?.pageInfo?.hasNextPage ?: false
+                ExploreCatalogPage(items = items, hasNextPage = hasNext)
+            } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
+
+            Result.success(pageData)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun matchesExploreFilterLocally(
+        anime: HomeAnilistAnime,
+        filter: ExploreCatalogFilter,
+        fromYear: Int?,
+        toYear: Int?,
+    ): Boolean {
+        if (filter.searchQuery.isNotBlank() &&
+            !anime.title.contains(filter.searchQuery.trim(), ignoreCase = true)
+        ) {
+            return false
+        }
+        if (fromYear != null && (anime.year == null || anime.year < fromYear)) return false
+        if (toYear != null && (anime.year == null || anime.year > toYear)) return false
+        if (filter.season != null && !filter.season.equals(anime.season, ignoreCase = true)) return false
+        if (filter.genres.isNotEmpty() && anime.genres.none { it in filter.genres }) return false
+        if (filter.formats.isNotEmpty() && anime.format !in filter.formats) return false
+        if (filter.statuses.isNotEmpty() && anime.status !in filter.statuses) return false
+        return true
+    }
+
+    suspend fun getMediaDetail(
+        mediaId: Int,
+        forceRefresh: Boolean = false,
+    ): Result<AnilistMediaDetail> = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            cacheMutex.withLock { detailCache[mediaId] }?.let { cached ->
+                return@withContext Result.success(cached)
+            }
+        }
+
+        try {
+            val response = graphQlClient
+                .query(AniListMediaDetailQuery(id = mediaId))
+                .execute()
+
+            val detail = response.dataOrElse(
+                errorLog = "AniList: Failed to load media detail ($mediaId)",
+                default = { null },
+            ) { data ->
+                val media = data.Media ?: return@dataOrElse null
+                val baseAnime = media.homeMediaFragment.toDomain() ?: return@dataOrElse null
+
+                val parsedStreaming = media.streamingEpisodes.orEmpty().mapIndexedNotNull { idx, ep ->
+                    val rawTitle = ep?.title?.trim().orEmpty()
+                    val parsed = parseStreamingEpisodeTitle(rawTitle, idx + 1)
+                    AnilistStreamingEpisode(
+                        number = parsed.first,
+                        title = parsed.second,
+                        thumbnail = ep?.thumbnail?.takeIf { it.isNotBlank() },
+                        site = ep?.site?.takeIf { it.isNotBlank() },
+                    )
+                }
+
+                val parsedRelations = media.relations?.edges.orEmpty().mapNotNull { edge ->
+                    val node = edge?.node ?: return@mapNotNull null
+                    if (node.type != MediaType.ANIME) return@mapNotNull null
+                    if (node.homeMediaFragment.isAdult == true) return@mapNotNull null
+                    val relAnime = node.homeMediaFragment.toDomain() ?: return@mapNotNull null
+                    val relType = edge.relationType?.rawValue ?: return@mapNotNull null
+                    AnilistRelationEntry(relationType = relType, anime = relAnime)
+                }
+
+                val parsedRecs = media.recommendations?.nodes.orEmpty().mapNotNull { rec ->
+                    val frag = rec?.mediaRecommendation?.homeMediaFragment ?: return@mapNotNull null
+                    if (frag.isAdult == true) return@mapNotNull null
+                    frag.toDomain()
+                }
+
+                val parsedTrailer = media.trailer?.let { tr ->
+                    val tid = tr.id?.takeIf { it.isNotBlank() } ?: return@let null
+                    val site = tr.site?.takeIf { it.isNotBlank() } ?: return@let null
+                    AnilistTrailer(
+                        id = tid,
+                        site = site,
+                        thumbnail = tr.thumbnail?.takeIf { it.isNotBlank() },
+                    )
+                }
+
+                AnilistMediaDetail(
+                    anime = baseAnime,
+                    endYear = media.endDate?.year,
+                    endMonth = media.endDate?.month,
+                    endDay = media.endDate?.day,
+                    popularity = media.popularity,
+                    favourites = media.favourites,
+                    sourceMaterial = media.source?.rawValue,
+                    countryOfOrigin = media.countryOfOrigin?.toString(),
+                    synonyms = media.synonyms.orEmpty().filterNotNull().filter { it.isNotBlank() },
+                    trailer = parsedTrailer,
+                    nextAiringEpisode = media.nextAiringEpisode?.episode,
+                    streamingEpisodes = parsedStreaming,
+                    relations = parsedRelations,
+                    recommendations = parsedRecs,
+                )
+            } ?: return@withContext Result.failure(IllegalStateException("Anime details unavailable"))
+
+            cacheMutex.withLock {
+                detailCache[mediaId] = detail
+            }
+            Result.success(detail)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches accurate per-season episode titles, thumbnails, durations, and synopses.
+     * Queries Taizen's single-request episodeList first for speed, falling back to parallel Kitsu pages.
+     */
+    suspend fun getSeasonEpisodesMetadata(
+        anime: HomeAnilistAnime,
+        forceRefresh: Boolean = false,
+    ): List<KitsuEpisodeMeta> = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            kitsuEpisodesCache[anime.id]?.let { return@withContext it }
+        }
+
+        val taizenEpisodes = fetchTaizenEpisodesMetadata(anime)
+        if (taizenEpisodes.isNotEmpty()) {
+            kitsuEpisodesCache[anime.id] = taizenEpisodes
+            return@withContext taizenEpisodes
+        }
+
+        val kitsuAnimeId = resolveKitsuAnimeId(anime) ?: return@withContext emptyList()
+        val collected = mutableListOf<KitsuEpisodeMeta>()
+
+        try {
+            val firstPage = fetchKitsuEpisodePage(kitsuAnimeId, offset = 0)
+            collected.addAll(firstPage)
+
+            if (firstPage.size >= 20) {
+                val extraPages = coroutineScope {
+                    (1..5).map { pageIdx ->
+                        async {
+                            fetchKitsuEpisodePage(kitsuAnimeId, offset = pageIdx * 20)
+                        }
+                    }.awaitAll()
+                }
+                extraPages.forEach { collected.addAll(it) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Fall back to already collected items or empty list
+        }
+
+        val sorted = collected.distinctBy { it.number }.sortedBy { it.number }
+        if (sorted.isNotEmpty()) {
+            kitsuEpisodesCache[anime.id] = sorted
+        }
+        sorted
+    }
+
+    private suspend fun fetchTaizenEpisodesMetadata(anime: HomeAnilistAnime): List<KitsuEpisodeMeta> {
+        return try {
+            val fields = "{ episodeList { number isSpecial title { english romaji } runtime overview image } }"
+            val query = if (anime.idMal != null) {
+                "query { byId: anime(id: ${anime.id}) $fields byMal: anime(idMal: ${anime.idMal}) $fields }"
+            } else {
+                "query { byId: anime(id: ${anime.id}) $fields }"
+            }
+            val payload = buildJsonObject { put("query", query) }.toString()
+            val request = POST(
+                url = "https://taizen.moe/api/graphql",
+                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject
+            val byIdList = dataObj?.get("byId")?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("episodeList")?.takeIf { it !is JsonNull }?.jsonArray
+            val byMalList = dataObj?.get("byMal")?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("episodeList")?.takeIf { it !is JsonNull }?.jsonArray
+            val chosenList = byIdList?.takeIf { it.isNotEmpty() } ?: byMalList ?: return emptyList()
+
+            chosenList.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val isSpecial = obj["isSpecial"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content == "true"
+                if (isSpecial) return@mapNotNull null
+                val num = obj["number"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                    ?: return@mapNotNull null
+                val titleObj = obj["title"]?.takeIf { it !is JsonNull }?.jsonObject
+                val eng = titleObj?.get("english")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }
+                val rom = titleObj?.get("romaji")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }
+                val runtime = obj["runtime"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                val overview = obj["overview"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()?.takeIf { it.isNotBlank() }
+                val image = obj["image"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }
+
+                KitsuEpisodeMeta(
+                    number = num,
+                    title = eng ?: rom ?: "Episode $num",
+                    thumbnail = image,
+                    durationMinutes = runtime,
+                    synopsis = overview,
+                )
+            }.distinctBy { it.number }.sortedBy { it.number }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun fetchKitsuEpisodePage(kitsuAnimeId: String, offset: Int): List<KitsuEpisodeMeta> {
+        return try {
+            val url = "https://kitsu.io/api/edge/episodes" +
+                "?filter[mediaType]=Anime&filter[mediaId]=$kitsuAnimeId" +
+                "&page[limit]=20&page[offset]=$offset&sort=number"
+            val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+            val root = json.parseToJsonElement(body).jsonObject
+            val dataArr = root["data"]?.jsonArray ?: return emptyList()
+            dataArr.mapNotNull { elem ->
+                val attrs = elem.jsonObject["attributes"]?.jsonObject ?: return@mapNotNull null
+                val num = attrs["number"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+                val title = attrs["canonicalTitle"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: "Episode $num"
+                val length = attrs["length"]?.jsonPrimitive?.intOrNull
+                val synopsis = attrs["synopsis"]?.jsonPrimitive?.content
+                    ?.replace(Regex("\\s*\\(Source:[^)]*\\)?\\s*$"), "")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                val thumb = attrs["thumbnail"]?.jsonObject?.let { t ->
+                    t["original"]?.jsonPrimitive?.content
+                        ?: t["large"]?.jsonPrimitive?.content
+                        ?: t["medium"]?.jsonPrimitive?.content
+                }?.takeIf { it.isNotBlank() }
+
+                KitsuEpisodeMeta(
+                    number = num,
+                    title = title,
+                    thumbnail = thumb,
+                    durationMinutes = length,
+                    synopsis = synopsis,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun resolveKitsuAnimeId(anime: HomeAnilistAnime): String? {
+        // 1. Exact AniList ID mapping on Kitsu
+        fetchKitsuIdByMapping("anilist/anime", anime.id.toString())?.let { return it }
+
+        // 2. Fallback to MyAnimeList ID mapping on Kitsu
+        anime.idMal?.let { malId ->
+            fetchKitsuIdByMapping("myanimelist/anime", malId.toString())?.let { return it }
+        }
+
+        // 3. Fallback to title search on Kitsu
+        val queryTitle = anime.romajiTitle ?: anime.englishTitle ?: anime.title
+        return try {
+            val encoded = URLEncoder.encode(queryTitle, "UTF-8")
+            val url = "https://kitsu.io/api/edge/anime?filter[text]=$encoded&page[limit]=5"
+            val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+            val dataArr = json.parseToJsonElement(body).jsonObject["data"]?.jsonArray ?: return null
+            val expectedEps = anime.episodes
+            val candidates = dataArr.mapNotNull { elem ->
+                val obj = elem.jsonObject
+                val id = obj["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val attrs = obj["attributes"]?.jsonObject ?: return@mapNotNull null
+                val canonical = attrs["canonicalTitle"]?.jsonPrimitive?.content.orEmpty()
+                val epCount = attrs["episodeCount"]?.jsonPrimitive?.intOrNull
+                Triple(id, canonical, epCount)
+            }
+            candidates.firstOrNull { (_, _, epCount) ->
+                expectedEps != null && epCount == expectedEps
+            }?.first ?: candidates.firstOrNull()?.first
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun fetchKitsuIdByMapping(site: String, externalId: String): String? {
+        return try {
+            val encodedSite = URLEncoder.encode(site, "UTF-8")
+            val url = "https://kitsu.io/api/edge/mappings" +
+                "?filter[externalSite]=$encodedSite&filter[externalId]=$externalId&include=item"
+            val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+            val root = json.parseToJsonElement(body).jsonObject
+            val included = root["included"]?.jsonArray ?: return null
+            included.firstOrNull()
+                ?.jsonObject
+                ?.get("id")
+                ?.jsonPrimitive
+                ?.content
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun getSeasonChain(detail: AnilistMediaDetail): List<AnilistSeasonEntry> = withContext(Dispatchers.IO) {
+        val rootAnime = detail.anime
+        val seriesFormats = setOf("TV", "TV_SHORT", "ONA")
+        val isSeriesRoot = rootAnime.format in seriesFormats
+
+        if (!isSeriesRoot) {
+            val eps = resolveEpisodeCount(rootAnime, detail.nextAiringEpisode, detail.streamingEpisodes.size)
+            return@withContext listOf(
+                AnilistSeasonEntry(
+                    seasonNumber = 1,
+                    anime = rootAnime,
+                    episodeCount = eps,
+                ),
+            )
+        }
+
+        val discovered = linkedMapOf<Int, Pair<HomeAnilistAnime, Int?>>()
+        discovered[rootAnime.id] = rootAnime to detail.nextAiringEpisode
+
+        val visited = hashSetOf(rootAnime.id)
+        var currentFrontier: List<AnilistRelationEntry> = detail.relations
+        var hops = 0
+
+        while (currentFrontier.isNotEmpty() && hops < 12 && discovered.size < 12) {
+            val candidatesToFetch = mutableListOf<Pair<HomeAnilistAnime, Boolean>>()
+            for (rel in currentFrontier) {
+                val isChainType = rel.relationType == MediaRelation.PREQUEL.rawValue ||
+                    rel.relationType == MediaRelation.SEQUEL.rawValue
+                if (!isChainType) continue
+
+                val relAnime = rel.anime
+                val validSeason = isValidSeriesSeason(candidate = relAnime, root = rootAnime)
+                val isBridgeMovie = relAnime.format == "MOVIE" && rel.relationType == MediaRelation.SEQUEL.rawValue
+                if (!validSeason && !isBridgeMovie) continue
+                if (!visited.add(relAnime.id)) continue
+
+                candidatesToFetch.add(relAnime to validSeason)
+                hops++
+                if (hops >= 12) break
+            }
+
+            if (candidatesToFetch.isEmpty()) break
+
+            val fetched = coroutineScope {
+                candidatesToFetch.map { (relAnime, validSeason) ->
+                    async { Triple(relAnime, validSeason, fetchSeasonChainNode(relAnime.id)) }
+                }.awaitAll()
+            }
+
+            val nextFrontier = mutableListOf<AnilistRelationEntry>()
+            for ((relAnime, validSeason, chainInfo) in fetched) {
+                if (validSeason) {
+                    if (chainInfo != null) {
+                        discovered[relAnime.id] = chainInfo.first to chainInfo.second
+                        nextFrontier.addAll(chainInfo.third)
+                    } else {
+                        discovered[relAnime.id] = relAnime to null
+                    }
+                    if (discovered.size >= 12) break
+                } else if (chainInfo != null) {
+                    // Traverse through bridged canon sequel movies (e.g. Mugen Train Movie -> Entertainment District)
+                    nextFrontier.addAll(chainInfo.third)
+                }
+            }
+            currentFrontier = nextFrontier
+        }
+
+        val sorted = discovered.values.sortedWith(
+            compareBy<Pair<HomeAnilistAnime, Int?>>(
+                { it.first.year ?: Int.MAX_VALUE },
+                { it.first.startMonth ?: Int.MAX_VALUE },
+                { it.first.startDay ?: Int.MAX_VALUE },
+                { it.first.id },
+            ),
+        )
+
+        sorted.mapIndexed { idx, (anime, nextEp) ->
+            val fallbackStreamCount = if (idx == 0 && anime.id == rootAnime.id) {
+                detail.streamingEpisodes.size
+            } else {
+                0
+            }
+            AnilistSeasonEntry(
+                seasonNumber = idx + 1,
+                anime = anime,
+                episodeCount = resolveEpisodeCount(anime, nextEp, fallbackStreamCount),
+            )
+        }
+    }
+
+    private fun isValidSeriesSeason(candidate: HomeAnilistAnime, root: HomeAnilistAnime): Boolean {
+        if (candidate.status == "NOT_YET_RELEASED") return false
+        return when (root.format) {
+            "ONA" -> {
+                candidate.format in setOf("ONA", "TV", "TV_SHORT") &&
+                    (candidate.episodes == null || candidate.episodes >= 6 || (root.episodes ?: 0) < 6)
+            }
+            "TV", "TV_SHORT" -> {
+                when (candidate.format) {
+                    "TV" -> true
+                    "TV_SHORT" -> candidate.episodes == null || candidate.episodes >= 6 || (root.episodes ?: 0) < 6
+                    // Only include multi-episode ONA sequel seasons, never 1-episode ONA spin-off prequels (e.g. MONSTERS)
+                    "ONA" -> (candidate.episodes ?: 0) >= 6
+                    else -> false
+                }
+            }
+            else -> false
+        }
+    }
+
+    private suspend fun fetchSeasonChainNode(
+        mediaId: Int,
+    ): Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>? {
+        seasonChainNodeCache[mediaId]?.let { return it }
+        return try {
+            val response = graphQlClient.query(AniListSeasonChainQuery(id = mediaId)).execute()
+            val nodeData = response.dataOrElse(
+                errorLog = "AniList: Failed to load season chain ($mediaId)",
+                default = { null },
+            ) { data ->
+                val media = data.Media ?: return@dataOrElse null
+                val anime = media.homeMediaFragment.toDomain() ?: return@dataOrElse null
+                val rels = media.relations?.edges.orEmpty().mapNotNull { edge ->
+                    val node = edge?.node ?: return@mapNotNull null
+                    if (node.type != MediaType.ANIME) return@mapNotNull null
+                    if (node.homeMediaFragment.isAdult == true) return@mapNotNull null
+                    val relAnime = node.homeMediaFragment.toDomain() ?: return@mapNotNull null
+                    val relType = edge.relationType?.rawValue ?: return@mapNotNull null
+                    AnilistRelationEntry(relationType = relType, anime = relAnime)
+                }
+                Triple(anime, media.nextAiringEpisode?.episode, rels)
+            }
+            if (nodeData != null) {
+                seasonChainNodeCache[mediaId] = nodeData
+            }
+            nodeData
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveEpisodeCount(
+        anime: HomeAnilistAnime,
+        nextAiringEpisode: Int?,
+        streamingCount: Int,
+    ): Int {
+        val airedSoFar = nextAiringEpisode?.minus(1)?.takeIf { it > 0 }
+        return anime.episodes
+            ?: if (anime.format == "MOVIE") {
+                1
+            } else {
+                airedSoFar
+                    ?: streamingCount.takeIf { it > 0 }
+                    ?: 12
+            }
+    }
+
+    private fun parseStreamingEpisodeTitle(raw: String, fallbackNum: Int): Pair<Int, String> {
+        val regex = Regex("^Episode\\s+(\\d+)\\s*[-:–]\\s*(.+)$", RegexOption.IGNORE_CASE)
+        val match = regex.find(raw)
+        return if (match != null) {
+            val num = match.groupValues[1].toIntOrNull() ?: fallbackNum
+            val title = match.groupValues[2].trim().ifBlank { "Episode $num" }
+            num to title
+        } else {
+            val numRegex = Regex("^Episode\\s+(\\d+)\\b", RegexOption.IGNORE_CASE)
+            val num = numRegex.find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: fallbackNum
+            val cleaned = raw.ifBlank { "Episode $num" }
+            num to cleaned
+        }
+    }
+}
+
+private fun HomeMediaFragment.toDomain(): HomeAnilistAnime? {
+    val english = title?.english?.takeIf { it.isNotBlank() }
+    val romaji = title?.romaji?.takeIf { it.isNotBlank() }
+    val native = title?.native?.takeIf { it.isNotBlank() }
+    val preferred = title?.userPreferred?.takeIf { it.isNotBlank() }
+    val resolvedTitle = english ?: romaji ?: preferred ?: native ?: return null
+    val mainStudio = studios?.nodes?.firstOrNull { !it?.name.isNullOrBlank() }?.name
+
+    return HomeAnilistAnime(
+        id = id,
+        idMal = idMal,
+        title = resolvedTitle,
+        romajiTitle = romaji,
+        englishTitle = english,
+        nativeTitle = native,
+        bannerImage = bannerImage?.takeIf { it.isNotBlank() },
+        coverImage = coverImage?.extraLarge ?: coverImage?.large,
+        description = cleanDescription(description),
+        year = seasonYear ?: startDate?.year,
+        season = season?.rawValue,
+        startMonth = startDate?.month,
+        startDay = startDate?.day,
+        studio = mainStudio,
+        genres = genres.orEmpty().filterNotNull(),
+        durationMinutes = duration,
+        episodes = episodes,
+        averageScore = averageScore,
+        format = format?.rawValue,
+        status = status?.rawValue,
+    )
+}
+
+private val DESC_BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+private val DESC_TAG_REGEX = Regex("<[^>]+>")
+private val DESC_MULTI_NEWLINE_REGEX = Regex("\n{3,}")
+
+private fun cleanDescription(raw: String?): String {
+    if (raw.isNullOrBlank()) return ""
+    return raw
+        .replace(DESC_BR_REGEX, "\n")
+        .replace(DESC_TAG_REGEX, "")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .replace(DESC_MULTI_NEWLINE_REGEX, "\n\n")
+        .trim()
+}

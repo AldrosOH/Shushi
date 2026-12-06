@@ -1,0 +1,754 @@
+package eu.kanade.tachiyomi.ui.home
+
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.SingleIn
+import eu.kanade.domain.anime.interactor.UpdateAnime
+import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.animesource.model.FetchType
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
+import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
+import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import logcat.LogPriority
+import mihon.domain.anime.model.toDomainAnime
+import mihon.domain.source.interactor.UpdateAnimeFromRemote
+import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.anime.interactor.GetAnime
+import tachiyomi.domain.anime.interactor.NetworkToLocalAnime
+import tachiyomi.domain.anime.model.Anime
+import tachiyomi.domain.anime.repository.AnimeRepository
+import tachiyomi.domain.category.interactor.GetCategories
+import tachiyomi.domain.category.interactor.SetAnimeCategories
+import tachiyomi.domain.episode.interactor.GetEpisodesByAnimeId
+import tachiyomi.domain.episode.model.Episode
+import tachiyomi.domain.episode.service.getEpisodeSort
+import tachiyomi.domain.library.model.LibraryAnime
+import tachiyomi.domain.library.service.LibraryPreferences
+import tachiyomi.domain.source.model.StubSource
+import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.source.local.isLocal
+import kotlin.time.Duration.Companion.seconds
+
+@Inject
+@SingleIn(AppScope::class)
+class AnilistSourceStreamHelper(
+    private val sourceManager: SourceManager,
+    private val sourcePreferences: SourcePreferences,
+    private val networkToLocalAnime: NetworkToLocalAnime,
+    private val updateAnimeFromRemote: UpdateAnimeFromRemote,
+    private val episodeLoader: EpisodeLoader,
+    private val updateAnime: UpdateAnime,
+    private val getAnime: GetAnime,
+    private val animeRepository: AnimeRepository,
+    private val getEpisodesByAnimeId: GetEpisodesByAnimeId,
+    private val getCategories: GetCategories,
+    private val setAnimeCategories: SetAnimeCategories,
+    private val libraryPreferences: LibraryPreferences,
+) {
+    private val searchDispatcher = Dispatchers.IO.limitedParallelism(5)
+
+    suspend fun getInstallableSources(): List<AnimeSource> {
+        val enabledLanguages = sourcePreferences.enabledLanguages.get()
+        val disabledSources = sourcePreferences.disabledSources.get()
+        val pinnedSources = sourcePreferences.pinnedSources.get()
+        val allNonStub = sourceManager.getAll()
+            .filter { it !is StubSource && !it.isLocal() && "${it.id}" !in disabledSources }
+
+        val languageFiltered = allNonStub.filter { it.lang in enabledLanguages }
+        val candidates = if (languageFiltered.isNotEmpty()) languageFiltered else allNonStub
+
+        return candidates.sortedWith(
+            compareBy(
+                { "${it.id}" !in pinnedSources },
+                { "${it.name.lowercase()} (${it.lang})" },
+            ),
+        )
+    }
+
+    suspend fun findLocalWatchlistMatches(
+        target: HomeAnilistAnime,
+        watchlist: List<LibraryAnime>,
+        seasonNumber: Int = 1,
+        rootSeriesTitles: List<String> = emptyList(),
+    ): List<SourceStreamMatch> {
+        val seasonTargets = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
+        val rootNorms = rootSeriesTitles.map(::normalizeTitle).filter { it.isNotBlank() }.toSet()
+
+        return watchlist
+            .map { it.anime }
+            .mapNotNull { local ->
+                val scored = scoreSeasonCandidate(
+                    candidateTitle = local.title,
+                    seasonTargets = seasonTargets,
+                    rootNorms = rootNorms,
+                    seasonNumber = seasonNumber,
+                    targetAnimeId = target.id,
+                    rootAnimeId = null,
+                )
+                if (scored.score >= 40) {
+                    val src = sourceManager.getOrStub(local.source)
+                    SourceStreamMatch(
+                        anime = local,
+                        source = src,
+                        matchScore = scored.score + if (!scored.isBaseOnlyMatch) 20 else 0,
+                        inWatchlist = true,
+                        isBaseSeriesFallback = scored.isBaseOnlyMatch,
+                    )
+                } else {
+                    null
+                }
+            }
+            .sortedByDescending { it.matchScore }
+    }
+
+    suspend fun searchSourcesProgressively(
+        target: HomeAnilistAnime,
+        sources: List<AnimeSource>,
+        initialMatches: List<SourceStreamMatch>,
+        seasonNumber: Int = 1,
+        rootSeriesTitles: List<String> = emptyList(),
+        onMatchesUpdated: (List<SourceStreamMatch>) -> Unit,
+    ): List<SourceStreamMatch> {
+        val matchesMutex = Mutex()
+        val accumulated = initialMatches.toMutableList()
+        val seenIds = initialMatches.mapTo(HashSet()) { it.anime.id }
+        val pinnedSources = sourcePreferences.pinnedSources.get()
+        val seasonTargets = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
+        val rootNorms = rootSeriesTitles.map(::normalizeTitle).filter { it.isNotBlank() }.toSet()
+        val queryList = buildSeasonSearchQueries(target, seasonNumber, rootSeriesTitles)
+
+        coroutineScope {
+            sources.map { source ->
+                async(searchDispatcher) {
+                    val results = searchSingleSourceWithQueries(source, queryList)
+                    if (results.isEmpty() || !isActive) return@async
+
+                    val scored = results.mapNotNull { candidate ->
+                        val scoredResult = scoreSeasonCandidate(
+                            candidateTitle = candidate.title,
+                            seasonTargets = seasonTargets,
+                            rootNorms = rootNorms,
+                            seasonNumber = seasonNumber,
+                            targetAnimeId = target.id,
+                            rootAnimeId = null,
+                        )
+                        if (scoredResult.score <= 0) return@mapNotNull null
+                        val pinnedBonus = if ("${source.id}" in pinnedSources) 10 else 0
+                        SourceStreamMatch(
+                            anime = candidate,
+                            source = source,
+                            matchScore = scoredResult.score + pinnedBonus,
+                            inWatchlist = candidate.favorite,
+                            isBaseSeriesFallback = scoredResult.isBaseOnlyMatch,
+                        )
+                    }
+                    if (scored.isEmpty()) return@async
+
+                    matchesMutex.withLock {
+                        scored.forEach { match ->
+                            if (seenIds.add(match.anime.id)) {
+                                accumulated.add(match)
+                            }
+                        }
+                        val sorted = accumulated.sortedWith(
+                            compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                                .thenByDescending { it.matchScore }
+                                .thenBy { it.anime.title },
+                        )
+                        onMatchesUpdated(sorted)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        return matchesMutex.withLock {
+            accumulated.sortedWith(
+                compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                    .thenByDescending { it.matchScore }
+                    .thenBy { it.anime.title },
+            )
+        }
+    }
+
+    suspend fun autoStreamEpisode(
+        target: HomeAnilistAnime,
+        episodeNumber: Int,
+        watchlist: List<LibraryAnime>,
+        seasonNumber: Int = 1,
+        cumulativeEpisodeOffset: Int = 0,
+        rootSeriesTitles: List<String> = emptyList(),
+    ): AutoStreamResult {
+        val sources = getInstallableSources()
+        val localMatches = findLocalWatchlistMatches(
+            target = target,
+            watchlist = watchlist,
+            seasonNumber = seasonNumber,
+            rootSeriesTitles = rootSeriesTitles,
+        )
+
+        if (sources.isEmpty() && localMatches.isEmpty()) {
+            return AutoStreamResult.FallbackToPicker(
+                matches = emptyList(),
+                hasInstalledSources = false,
+                reason = "NO_SOURCES",
+            )
+        }
+
+        val allMatches = if (sources.isNotEmpty()) {
+            searchSourcesProgressively(
+                target = target,
+                sources = sources,
+                initialMatches = localMatches,
+                seasonNumber = seasonNumber,
+                rootSeriesTitles = rootSeriesTitles,
+                onMatchesUpdated = {},
+            )
+        } else {
+            localMatches
+        }
+
+        if (allMatches.isEmpty()) {
+            return AutoStreamResult.FallbackToPicker(
+                matches = emptyList(),
+                hasInstalledSources = true,
+                reason = "NO_MATCHES",
+            )
+        }
+
+        // First try candidates that specifically match this season (or FetchType.Seasons containers)
+        val specificCandidates = allMatches.filter { !it.isBaseSeriesFallback }.take(3)
+        for (candidate in specificCandidates) {
+            val resolved = resolveSeasonAwareStream(
+                match = candidate,
+                seasonTarget = target,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+                strictSeasonCheck = false,
+            )
+            if (resolved is StreamResolutionResult.PlayEpisode) {
+                return AutoStreamResult.ReadyToPlay(
+                    animeId = resolved.animeId,
+                    episodeId = resolved.episodeId,
+                    hosters = resolved.hosters,
+                )
+            }
+        }
+
+        // Next, check base-series candidates ONLY if they have FetchType.Seasons or cumulative episode numbers
+        val baseCandidates = allMatches.filter { it.isBaseSeriesFallback }.take(2)
+        for (candidate in baseCandidates) {
+            val resolved = resolveSeasonAwareStream(
+                match = candidate,
+                seasonTarget = target,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+                strictSeasonCheck = true,
+            )
+            if (resolved is StreamResolutionResult.PlayEpisode) {
+                return AutoStreamResult.ReadyToPlay(
+                    animeId = resolved.animeId,
+                    episodeId = resolved.episodeId,
+                    hosters = resolved.hosters,
+                )
+            }
+        }
+
+        // Filter fallback popup so explicit Season 2+ shows prioritize real season matches over Season 1 entries
+        val displayMatches = if (seasonNumber > 1) {
+            val nonBase = allMatches.filter { !it.isBaseSeriesFallback }
+            if (nonBase.isNotEmpty()) nonBase else allMatches
+        } else {
+            allMatches
+        }
+
+        return AutoStreamResult.FallbackToPicker(
+            matches = displayMatches,
+            hasInstalledSources = true,
+            reason = "AUTO_STREAM_FAILED",
+        )
+    }
+
+    suspend fun resolveWatchlistToggle(
+        anime: HomeAnilistAnime,
+        watchlist: List<LibraryAnime>,
+    ): WatchlistToggleResult {
+        val existingLibraryMatch = findLibraryMatch(anime, watchlist)
+        if (existingLibraryMatch != null) {
+            updateAnime.awaitUpdateFavorite(existingLibraryMatch.anime.id, false)
+            return WatchlistToggleResult.Updated(added = false)
+        }
+
+        val sources = getInstallableSources()
+        if (sources.isEmpty()) {
+            return WatchlistToggleResult.NoSourcesInstalled
+        }
+
+        val bestMatch = findBestSourceMatch(anime, sources)
+            ?: return WatchlistToggleResult.NoSourceMatch
+
+        addAnimeToWatchlist(bestMatch.anime)
+        return WatchlistToggleResult.Updated(added = true)
+    }
+
+    suspend fun resolveEpisodeToStream(
+        match: SourceStreamMatch,
+        preferredEpisodeNumber: Int? = null,
+        seasonTarget: HomeAnilistAnime? = null,
+        seasonNumber: Int = 1,
+        cumulativeEpisodeOffset: Int = 0,
+    ): StreamResolutionResult {
+        if (match.anime.fetchType == FetchType.Seasons && seasonTarget != null && preferredEpisodeNumber != null) {
+            return resolveSeasonContainerStream(
+                match = match,
+                seasonTarget = seasonTarget,
+                seasonNumber = seasonNumber,
+                episodeNumber = preferredEpisodeNumber,
+                strictHosterCheck = false,
+            )
+        }
+        return resolveEpisodeWithHosters(
+            match = match,
+            preferredEpisodeNumber = preferredEpisodeNumber,
+            cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+            strictEpisodeMatch = false,
+        )
+    }
+
+    private suspend fun resolveSeasonAwareStream(
+        match: SourceStreamMatch,
+        seasonTarget: HomeAnilistAnime,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        cumulativeEpisodeOffset: Int,
+        strictSeasonCheck: Boolean,
+    ): StreamResolutionResult {
+        if (match.anime.fetchType == FetchType.Seasons) {
+            return resolveSeasonContainerStream(
+                match = match,
+                seasonTarget = seasonTarget,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                strictHosterCheck = true,
+            )
+        }
+
+        if (strictSeasonCheck && seasonNumber > 1) {
+            val episodes = ensureSyncedEpisodes(match)
+            if (episodes.isEmpty()) return StreamResolutionResult.NoEpisodes
+
+            // Only accept a Season 1/base entry for Season 2+ if it actually has cumulative episodes (e.g. Ep 57)
+            // or episodes labeled with the season number (e.g. "S4 E2")
+            val cumulativeEpNum = cumulativeEpisodeOffset + episodeNumber
+            val matchingEp = episodes.firstOrNull { ep ->
+                ep.episodeNumber.toInt() == cumulativeEpNum && cumulativeEpisodeOffset > 0
+            } ?: episodes.firstOrNull { ep ->
+                episodeNameMatchesSeason(ep.name, seasonNumber, episodeNumber)
+            } ?: return StreamResolutionResult.NoEpisodes
+
+            val latestAnime = getAnime.await(match.anime.id) ?: match.anime
+            val hosters = fetchHostersWithTimeout(matchingEp, latestAnime, match.source)
+            if (hosters.isNullOrEmpty()) {
+                return StreamResolutionResult.Error("No streams found")
+            }
+            return StreamResolutionResult.PlayEpisode(
+                animeId = latestAnime.id,
+                episodeId = matchingEp.id,
+                hosters = hosters,
+            )
+        }
+
+        return resolveEpisodeWithHosters(
+            match = match,
+            preferredEpisodeNumber = episodeNumber,
+            cumulativeEpisodeOffset = 0,
+            strictEpisodeMatch = true,
+        )
+    }
+
+    private suspend fun resolveSeasonContainerStream(
+        match: SourceStreamMatch,
+        seasonTarget: HomeAnilistAnime,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        strictHosterCheck: Boolean,
+    ): StreamResolutionResult {
+        return try {
+            var seasons = animeRepository.getAnimeSeasonsById(match.anime.id)
+                .sortedBy { it.anime.seasonSourceOrder }
+            if (seasons.isEmpty()) {
+                withTimeoutOrNull(15.seconds) {
+                    updateAnimeFromRemote.awaitSeasonsUpdate(
+                        source = match.source,
+                        anime = match.anime,
+                        fetchDetails = true,
+                        fetchSeasons = true,
+                        manualFetch = true,
+                    )
+                }
+                seasons = animeRepository.getAnimeSeasonsById(match.anime.id)
+                    .sortedBy { it.anime.seasonSourceOrder }
+            }
+            if (seasons.isEmpty()) return StreamResolutionResult.OpenAnime(match.anime.id)
+
+            val seasonTitles = seasonTarget.searchTitles()
+            val matchedChild = seasons.firstOrNull { child ->
+                scoreRawTitles(child.anime.title, seasonTitles) >= 60
+            } ?: seasons.firstOrNull { child ->
+                child.anime.seasonNumber.toInt() == seasonNumber
+            } ?: seasons.getOrNull(seasonNumber - 1)
+                ?: return StreamResolutionResult.OpenAnime(match.anime.id)
+
+            val childMatch = SourceStreamMatch(
+                anime = matchedChild.anime,
+                source = match.source,
+                matchScore = 100,
+                inWatchlist = matchedChild.anime.favorite,
+            )
+            resolveEpisodeWithHosters(
+                match = childMatch,
+                preferredEpisodeNumber = episodeNumber,
+                cumulativeEpisodeOffset = 0,
+                strictEpisodeMatch = strictHosterCheck,
+            )
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Failed to resolve season container ${match.anime.title}" }
+            StreamResolutionResult.OpenAnime(match.anime.id)
+        }
+    }
+
+    private suspend fun ensureSyncedEpisodes(match: SourceStreamMatch): List<Episode> {
+        var episodes = getEpisodesByAnimeId.await(match.anime.id, applyScanlatorFilter = true)
+        if (episodes.isEmpty()) {
+            withTimeoutOrNull(15.seconds) {
+                updateAnimeFromRemote.awaitEpisodesUpdate(
+                    source = match.source,
+                    anime = match.anime,
+                    fetchDetails = true,
+                    fetchEpisodes = true,
+                    manualFetch = true,
+                )
+            }
+            episodes = getEpisodesByAnimeId.await(match.anime.id, applyScanlatorFilter = true)
+        }
+        return episodes
+    }
+
+    private suspend fun resolveEpisodeWithHosters(
+        match: SourceStreamMatch,
+        preferredEpisodeNumber: Int?,
+        cumulativeEpisodeOffset: Int,
+        strictEpisodeMatch: Boolean,
+    ): StreamResolutionResult {
+        if (match.anime.fetchType == FetchType.Seasons) {
+            return StreamResolutionResult.OpenAnime(match.anime.id)
+        }
+
+        return try {
+            var episodes = ensureSyncedEpisodes(match)
+            if (episodes.isEmpty()) {
+                val updatedAnime = getAnime.await(match.anime.id)
+                if (updatedAnime?.fetchType == FetchType.Seasons) {
+                    return StreamResolutionResult.OpenAnime(updatedAnime.id)
+                }
+                return StreamResolutionResult.NoEpisodes
+            }
+
+            val latestAnime = getAnime.await(match.anime.id) ?: match.anime
+            val sortedEpisodes = episodes.sortedWith(getEpisodeSort(latestAnime, sortDescending = false))
+            val targetEpisode = if (preferredEpisodeNumber != null) {
+                sortedEpisodes.firstOrNull { it.episodeNumber.toInt() == preferredEpisodeNumber }
+                    ?: sortedEpisodes.firstOrNull {
+                        cumulativeEpisodeOffset > 0 &&
+                            it.episodeNumber.toInt() == cumulativeEpisodeOffset + preferredEpisodeNumber
+                    }
+                    ?: if (strictEpisodeMatch && sortedEpisodes.size > 1) {
+                        return StreamResolutionResult.NoEpisodes
+                    } else {
+                        sortedEpisodes.firstOrNull { !it.seen } ?: sortedEpisodes.first()
+                    }
+            } else {
+                sortedEpisodes.firstOrNull { !it.seen } ?: sortedEpisodes.first()
+            }
+
+            val hosters = fetchHostersWithTimeout(targetEpisode, latestAnime, match.source)
+            if (strictEpisodeMatch && hosters.isNullOrEmpty()) {
+                return StreamResolutionResult.Error("No playable streams returned by ${match.source.name}")
+            }
+
+            StreamResolutionResult.PlayEpisode(
+                animeId = latestAnime.id,
+                episodeId = targetEpisode.id,
+                hosters = hosters?.takeIf { it.isNotEmpty() },
+            )
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Failed to stream match ${match.anime.title}" }
+            StreamResolutionResult.Error(e.message ?: "ERROR")
+        }
+    }
+
+    private suspend fun fetchHostersWithTimeout(
+        episode: Episode,
+        anime: Anime,
+        source: AnimeSource,
+    ): List<Hoster>? {
+        return withTimeoutOrNull(15.seconds) {
+            try {
+                episodeLoader.getHosters(episode, anime, source)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    fun isInWatchlist(anime: HomeAnilistAnime, watchlistNormalizedTitles: Set<String>): Boolean {
+        return anime.isInNormalizedWatchlist(watchlistNormalizedTitles)
+    }
+
+    fun normalizeTitle(raw: String): String = normalizeAnimeTitle(raw)
+
+    private fun buildSeasonSearchQueries(
+        target: HomeAnilistAnime,
+        seasonNumber: Int,
+        rootSeriesTitles: List<String>,
+    ): List<String> {
+        val seasonTitles = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
+        return (seasonTitles + rootSeriesTitles)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(4)
+    }
+
+    private fun buildSeasonTargetTitles(
+        target: HomeAnilistAnime,
+        seasonNumber: Int,
+        rootSeriesTitles: List<String>,
+    ): List<String> {
+        val base = target.searchTitles().toMutableList()
+        if (seasonNumber > 1 && rootSeriesTitles.isNotEmpty()) {
+            val primaryRoot = rootSeriesTitles.first()
+            val shortRoot = primaryRoot.substringBefore(":").trim()
+            // Extract arc suffix if title starts with root prefix (e.g. "Demon Slayer: Kimetsu no Yaiba Hashira Training Arc")
+            target.title.removePrefix(primaryRoot).trim(' ', ':', '-', '–').takeIf { it.length >= 4 }?.let { arc ->
+                base.add(arc)
+                if (shortRoot.isNotBlank() && shortRoot != primaryRoot) {
+                    base.add("$shortRoot $arc")
+                }
+            }
+            base.add("$primaryRoot Season $seasonNumber")
+            if (shortRoot.isNotBlank() && shortRoot != primaryRoot) {
+                base.add("$shortRoot Season $seasonNumber")
+            }
+        }
+        return base.distinct()
+    }
+
+    private fun scoreSeasonCandidate(
+        candidateTitle: String,
+        seasonTargets: List<String>,
+        rootNorms: Set<String>,
+        seasonNumber: Int,
+        targetAnimeId: Int,
+        rootAnimeId: Int?,
+    ): SeasonMatchScore {
+        val normCandidate = normalizeTitle(candidateTitle)
+        if (normCandidate.isBlank()) return SeasonMatchScore(0, false)
+
+        if (seasonNumber > 1) {
+            val arcSpecificScore = scoreArcSuffix(candidateTitle, seasonTargets, rootNorms)
+            // Only reject on season-number mismatch if the candidate doesn't explicitly match this arc's unique name
+            if (arcSpecificScore < 60) {
+                val candSeason = extractExplicitSeasonNumber(candidateTitle)
+                if (candSeason != null && candSeason != seasonNumber) {
+                    return SeasonMatchScore(0, false)
+                }
+            }
+
+            // If candidate exactly equals the root Season 1 title without any season/arc suffix, mark as base fallback
+            if (normCandidate in rootNorms && targetAnimeId != rootAnimeId) {
+                val seasonNorms = seasonTargets.map(::normalizeTitle).toSet()
+                if (normCandidate !in seasonNorms ||
+                    seasonTargets.firstOrNull()?.let(::normalizeTitle) != normCandidate
+                ) {
+                    return SeasonMatchScore(score = 25, isBaseOnlyMatch = true)
+                }
+            }
+        }
+
+        val score = scoreRawTitles(candidateTitle, seasonTargets)
+        return SeasonMatchScore(score = score, isBaseOnlyMatch = false)
+    }
+
+    private fun scoreArcSuffix(
+        candidateTitle: String,
+        seasonTargets: List<String>,
+        rootNorms: Set<String>,
+    ): Int {
+        val arcTargets = seasonTargets.filter { target ->
+            val normTarget = normalizeTitle(target)
+            normTarget !in rootNorms &&
+                !Regex("^.*\\bseason\\s*\\d+$", RegexOption.IGNORE_CASE).matches(normTarget)
+        }
+        if (arcTargets.isEmpty()) return 0
+        return scoreRawTitles(candidateTitle, arcTargets)
+    }
+
+    private fun extractExplicitSeasonNumber(title: String): Int? {
+        val regex = Regex("\\b(?:season|s)\\s*(\\d+)\\b|\\b(\\d+)(?:st|nd|rd|th)\\s+season\\b", RegexOption.IGNORE_CASE)
+        val match = regex.find(title) ?: return null
+        return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
+    }
+
+    private fun episodeNameMatchesSeason(epName: String, seasonNumber: Int, episodeNumber: Int): Boolean {
+        val regex = Regex("(?:s|season\\s*)0*$seasonNumber\\D+0*$episodeNumber\\b", RegexOption.IGNORE_CASE)
+        return regex.containsMatchIn(epName)
+    }
+
+    private fun findLibraryMatch(anilistAnime: HomeAnilistAnime, watchlist: List<LibraryAnime>): LibraryAnime? {
+        val candidateTitles = anilistAnime.searchTitles().map(::normalizeTitle).toSet()
+        return watchlist.firstOrNull { lib ->
+            normalizeTitle(lib.anime.title) in candidateTitles
+        }
+    }
+
+    private suspend fun addAnimeToWatchlist(anime: Anime) {
+        if (anime.favorite) return
+        val updated = updateAnime.awaitUpdateFavorite(anime.id, true)
+        if (!updated) return
+
+        val categories = getCategories.await().filterNot { it.isSystemCategory }
+        val defaultCategoryId = libraryPreferences.defaultCategory.get().toLong()
+        val defaultCategory = categories.find { it.id == defaultCategoryId }
+        when {
+            defaultCategory != null -> setAnimeCategories.await(anime.id, listOf(defaultCategory.id))
+            defaultCategoryId == 0L || categories.isEmpty() -> setAnimeCategories.await(anime.id, emptyList())
+        }
+    }
+
+    private suspend fun searchSingleSourceWithQueries(
+        source: AnimeSource,
+        queries: List<String>,
+    ): List<Anime> {
+        val collected = mutableListOf<Anime>()
+        val seenUrls = HashSet<String>()
+        for (query in queries) {
+            val result = withTimeoutOrNull(12.seconds) {
+                try {
+                    val page = source.getSearchAnime(1, query, source.getFilterList())
+                    page.animes
+                        .take(6)
+                        .map { it.toDomainAnime(source.id) }
+                        .distinctBy { it.url }
+                        .let { networkToLocalAnime(it) }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }.orEmpty()
+            result.forEach { anime ->
+                if (seenUrls.add(anime.url)) {
+                    collected.add(anime)
+                }
+            }
+            if (collected.size >= 6) break
+        }
+        return collected
+    }
+
+    private suspend fun findBestSourceMatch(
+        target: HomeAnilistAnime,
+        sources: List<AnimeSource>,
+    ): SourceStreamMatch? = coroutineScope {
+        val pinnedSources = sourcePreferences.pinnedSources.get()
+        sources.take(6).map { source ->
+            async(searchDispatcher) {
+                searchSingleSourceWithQueries(source, target.searchTitles().take(2)).mapNotNull { candidate ->
+                    val score = scoreRawTitles(candidate.title, target.searchTitles())
+                    if (score >= 45) {
+                        val pinnedBonus = if ("${source.id}" in pinnedSources) 10 else 0
+                        SourceStreamMatch(candidate, source, score + pinnedBonus, candidate.favorite)
+                    } else {
+                        null
+                    }
+                }.maxByOrNull { it.matchScore }
+            }
+        }.awaitAll().filterNotNull().maxByOrNull { it.matchScore }
+    }
+
+    private fun scoreRawTitles(candidateTitle: String, targets: List<String>): Int {
+        val normCandidate = normalizeTitle(candidateTitle)
+        if (normCandidate.isBlank()) return 0
+
+        var best = 0
+        for (target in targets) {
+            val normTarget = normalizeTitle(target)
+            if (normTarget.isBlank()) continue
+
+            val score = when {
+                normCandidate == normTarget -> 100
+                normCandidate.startsWith(normTarget) || normTarget.startsWith(normCandidate) -> 80
+                normCandidate.contains(normTarget) || normTarget.contains(normCandidate) -> 65
+                else -> {
+                    val cTokens = normCandidate.split(" ").filter { it.length > 1 }.toSet()
+                    val tTokens = normTarget.split(" ").filter { it.length > 1 }.toSet()
+                    if (cTokens.isEmpty() || tTokens.isEmpty()) {
+                        0
+                    } else {
+                        val overlap = cTokens.intersect(tTokens).size
+                        val union = cTokens.union(tTokens).size
+                        val ratio = overlap.toFloat() / union.toFloat()
+                        if (ratio >= 0.4f) (ratio * 60).toInt() else 0
+                    }
+                }
+            }
+            if (score > best) best = score
+        }
+        return best
+    }
+
+    private data class SeasonMatchScore(
+        val score: Int,
+        val isBaseOnlyMatch: Boolean,
+    )
+
+    sealed interface WatchlistToggleResult {
+        data class Updated(val added: Boolean) : WatchlistToggleResult
+        data object NoSourcesInstalled : WatchlistToggleResult
+        data object NoSourceMatch : WatchlistToggleResult
+    }
+
+    sealed interface StreamResolutionResult {
+        data class PlayEpisode(
+            val animeId: Long,
+            val episodeId: Long,
+            val hosters: List<Hoster>? = null,
+        ) : StreamResolutionResult
+        data class OpenAnime(val animeId: Long) : StreamResolutionResult
+        data object NoEpisodes : StreamResolutionResult
+        data class Error(val message: String) : StreamResolutionResult
+    }
+
+    sealed interface AutoStreamResult {
+        data class ReadyToPlay(
+            val animeId: Long,
+            val episodeId: Long,
+            val hosters: List<Hoster>?,
+        ) : AutoStreamResult
+        data class FallbackToPicker(
+            val matches: List<SourceStreamMatch>,
+            val hasInstalledSources: Boolean,
+            val reason: String,
+        ) : AutoStreamResult
+    }
+}

@@ -1,0 +1,274 @@
+fragment HomeMediaFragment on Media {
+  id
+  idMal
+  isAdult
+  title {
+    english
+    romaji
+    native
+    userPreferred
+  }
+  format
+  status
+  description(asHtml: false)
+  season
+  startDate {
+    year
+    month
+    day
+  }
+  seasonYear
+  episodes
+  duration
+  averageScore
+  genres
+  bannerImage
+  coverImage {
+    extraLarge
+    large
+    color
+  }
+  studios(isMain: true) {
+    nodes {
+      name
+    }
+  }
+}
+
+query AniListHomeFeedQuery {
+  trending: Page(page: 1, perPage: 16) {
+    media(
+      type: ANIME
+      isAdult: false
+      sort: [TRENDING_DESC, POPULARITY_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+  specialForYou: Page(page: 1, perPage: 18) {
+    media(
+      type: ANIME
+      isAdult: false
+      sort: [FAVOURITES_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+  popular: Page(page: 1, perPage: 18) {
+    pageInfo {
+      hasNextPage
+    }
+    media(
+      type: ANIME
+      isAdult: false
+      sort: [POPULARITY_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
+
+query AniListPopularPageQuery($page: Int!, $perPage: Int!) {
+  Page(page: $page, perPage: $perPage) {
+    pageInfo {
+      hasNextPage
+    }
+    media(
+      type: ANIME
+      isAdult: false
+      sort: [POPULARITY_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
+
+query AniListHomeSearchQuery($search: String!) {
+  Page(page: 1, perPage: 24) {
+    media(
+      type: ANIME
+      search: $search
+      isAdult: false
+      sort: [POPULARITY_DESC, TRENDING_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
+
+query AniListExploreCatalogQuery(
+  $page: Int!
+  $perPage: Int!
+  $search: String
+  $season: MediaSeason
+  $startDateGreater: FuzzyDateInt
+  $startDateLesser: FuzzyDateInt
+  $genres: [String]
+  $formats: [MediaFormat]
+  $statuses: [MediaStatus]
+  $sort: [MediaSort!]!
+) {
+  Page(page: $page, perPage: $perPage) {
+    pageInfo {
+      hasNextPage
+    }
+    media(
+      type: ANIME
+      isAdult: false
+      search: $search
+      season: $season
+      startDate_greater: $startDateGreater
+      startDate_lesser: $startDateLesser
+      genre_in: $genres
+      format_in: $formats
+      status_in: $statuses
+      sort: $sort
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
+
+query AniListStudioCatalogQuery(
+  $studio: String!
+  $page: Int!
+  $perPage: Int!
+  $sort: [MediaSort!]!
+) {
+  Studio(search: $studio) {
+    id
+    name
+    media(
+      isMain: true
+      sort: $sort
+      page: $page
+      perPage: $perPage
+    ) {
+      pageInfo {
+        hasNextPage
+      }
+      nodes {
+        type
+        ...HomeMediaFragment
+      }
+    }
+  }
+}
+
+query AniListMediaDetailQuery($id: Int!) {
+  Media(id: $id, type: ANIME) {
+    ...HomeMediaFragment
+    endDate {
+      year
+      month
+      day
+    }
+    popularity
+    favourites
+    source
+    countryOfOrigin
+    synonyms
+    trailer {
+      id
+      site
+      thumbnail
+    }
+    nextAiringEpisode {
+      episode
+      airingAt
+      timeUntilAiring
+    }
+    streamingEpisodes {
+      title
+      thumbnail
+      url
+      site
+    }
+    relations {
+      edges {
+        relationType
+        node {
+          type
+          ...HomeMediaFragment
+        }
+      }
+    }
+    recommendations(sort: [RATING_DESC], perPage: 16) {
+      nodes {
+        mediaRecommendation {
+          ...HomeMediaFragment
+        }
+      }
+    }
+  }
+}
+
+query AniListSeasonChainQuery($id: Int!) {
+  Media(id: $id, type: ANIME) {
+    ...HomeMediaFragment
+    nextAiringEpisode {
+      episode
+    }
+    relations {
+      edges {
+        relationType
+        node {
+          type
+          ...HomeMediaFragment
+        }
+      }
+    }
+  }
+}
+
+query AniListDailyAiringQuery($airingAtGreater: Int!, $airingAtLesser: Int!) {
+  schedules: Page(page: 1, perPage: 40) {
+    airingSchedules(
+      airingAt_greater: $airingAtGreater
+      airingAt_lesser: $airingAtLesser
+      sort: [TIME_DESC]
+    ) {
+      media {
+        type
+        popularity
+        ...HomeMediaFragment
+      }
+    }
+  }
+  fallback: Page(page: 1, perPage: 20) {
+    media(
+      type: ANIME
+      format_in: [TV, TV_SHORT, ONA]
+      status: RELEASING
+      isAdult: false
+      sort: [TRENDING_DESC, POPULARITY_DESC]
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
+
+query AniListTopMediaSectionQuery(
+  $formats: [MediaFormat]
+  $statuses: [MediaStatus]
+  $genres: [String]
+  $startDateGreater: FuzzyDateInt
+  $startDateLesser: FuzzyDateInt
+  $sort: [MediaSort!]!
+  $perPage: Int!
+) {
+  Page(page: 1, perPage: $perPage) {
+    media(
+      type: ANIME
+      isAdult: false
+      format_in: $formats
+      status_in: $statuses
+      genre_in: $genres
+      startDate_greater: $startDateGreater
+      startDate_lesser: $startDateLesser
+      sort: $sort
+    ) {
+      ...HomeMediaFragment
+    }
+  }
+}
