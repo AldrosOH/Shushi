@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.connection.ConnectionManager
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.system.notificationBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,14 +31,16 @@ import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.app.di.appGraph
 import mihon.core.metro.metroGraph
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.model.Category.Companion.UNCATEGORIZED_ID
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.i18n.aniyomi.AYMR
-import kotlin.math.ceil
-import kotlin.math.floor
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.cancellation.CancellationException
 import mihon.icons.materialsymbols.R as MaterialSymbolsR
 import mihon.icons.simpleicons.R as SimpleIconsR
 
@@ -69,9 +72,9 @@ class DiscordRPCService : Service() {
         try {
             rpc = if (token.isNotBlank()) DiscordRPC(token, status) else null
             try {
-                discordScope.launch(Dispatchers.IO) { setScreen(this@DiscordRPCService) }
+                discordScope.launch(Dispatchers.IO) { clearActivity() }
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Failed to set initial screen" }
+                logcat(LogPriority.ERROR, e) { "Failed to clear initial activity" }
                 stopSelf()
             }
         } catch (e: Exception) {
@@ -130,7 +133,7 @@ class DiscordRPCService : Service() {
             // Reinitialize RPC
             rpc = DiscordRPC(token, status)
             discordScope.launch(Dispatchers.IO) {
-                setScreen(this@DiscordRPCService)
+                clearActivity()
             }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to restart discord rpc" }
@@ -250,8 +253,10 @@ class DiscordRPCService : Service() {
                 }
             }
 
-        private const val MP_PREFIX = "mp:"
-        private const val EXTERNAL_PREFIX = "external/"
+        private val externalAssetCache = ConcurrentHashMap<String, String>()
+
+        @Volatile
+        private var shushiLogoReachable: Boolean? = null
         private val json = Json {
             encodeDefaults = true
             allowStructuredMapKeys = true
@@ -272,37 +277,28 @@ class DiscordRPCService : Service() {
             updateDiscordRPC(context, playerData, discordScreen)
         }
 
+        internal suspend fun clearActivity() {
+            handler.removeCallbacksAndMessages(null)
+            try {
+                rpc?.clearRPC()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "Error clearing Discord activity" }
+            }
+        }
+
         internal suspend fun setScreen(
             context: Context,
             discordScreen: DiscordScreen = lastUsedScreen,
             playerData: PlayerData = PlayerData(),
         ) {
             handler.removeCallbacksAndMessages(null)
-            // if (PipState.mode == PipState.ON && discordScreen != DiscordScreen.VIDEO) return
-            lastUsedScreen = discordScreen
-
-            if (rpc == null) return
-
-            val name = playerData.animeTitle ?: context.stringResource(MR.strings.app_name)
-            val details = playerData.animeTitle ?: context.stringResource(discordScreen.details)
-            val state = playerData.episodeNumber ?: context.stringResource(discordScreen.text)
-            val imageUrl = playerData.thumbnailUrl ?: discordScreen.imageUrl
-
-            rpc!!.updateRPC(
-                activity = DiscordActivity(
-                    name = name,
-                    details = details,
-                    state = state,
-                    type = 3,
-                    timestamps = DiscordActivity.Timestamps(start = since),
-                    assets = DiscordActivity.Assets(
-                        largeImage = "mp:$imageUrl",
-                        smallImage = "mp:${DiscordScreen.APP.imageUrl}",
-                        smallText = context.stringResource(DiscordScreen.APP.text),
-                    ),
-                ),
-                since = since,
-            )
+            if (discordScreen != DiscordScreen.VIDEO) {
+                clearActivity()
+                return
+            }
+            updateDiscordRPC(context, playerData, discordScreen)
         }
 
         private suspend fun updateDiscordRPC(
@@ -316,34 +312,41 @@ class DiscordRPCService : Service() {
 
             val customMessage = connectionPreferences.discordCustomMessage.get()
             val showProgress = connectionPreferences.discordShowProgress.get()
+            val showEpisodeTitle = connectionPreferences.discordShowEpisodeTitle.get()
             val showTimestamp = connectionPreferences.discordShowTimestamp.get()
             val showButtons = connectionPreferences.discordShowButtons.get()
             val showDownloadButton = connectionPreferences.discordShowDownloadButton.get()
             val showDiscordButton = connectionPreferences.discordShowDiscordButton.get()
 
-            val name = playerData.animeTitle ?: appName
-            val details = when {
-                customMessage.isNotBlank() -> customMessage
-                playerData.animeTitle != null -> playerData.animeTitle
-                else -> context.stringResource(discordScreen.details)
-            }
+            val texts = buildWatchPresenceTexts(
+                animeTitle = playerData.animeTitle,
+                rawEpisodeName = playerData.rawEpisodeName,
+                episodeNumber = playerData.numericEpisodeNumber,
+                episodeNumberFallback = playerData.episodeNumber,
+                showEpisodeTitle = showEpisodeTitle,
+                showProgress = showProgress,
+                isPaused = playerData.paused == true,
+                pausedLabel = context.stringResource(MR.strings.paused),
+                customMessage = customMessage,
+                fallbackAppName = appName,
+                fallbackDetails = context.stringResource(discordScreen.details),
+            )
 
-            val state = when {
-                playerData.paused == true -> context.stringResource(MR.strings.paused)
-                !showProgress -> null
-                playerData.episodeNumber != null -> playerData.episodeNumber
-                else -> context.stringResource(discordScreen.text)
-            }
+            val rpcExternalAsset = getRPCExternalAsset(context)
+            val largeImage = normalizeDiscordAssetUri(playerData.thumbnailUrl)
+                ?: resolveScreenImageAsset(rpcExternalAsset, discordScreen.imageUrl)
+            val smallImage = resolveShushiLogoAsset(context.appGraph.networkHelper.client, rpcExternalAsset)
 
-            val imageUrl = playerData.thumbnailUrl ?: discordScreen.imageUrl
-
-            val timestamps = if (showTimestamp) {
-                DiscordActivity.Timestamps(
-                    start = playerData.startTimestamp ?: since,
-                    end = playerData.endTimestamp,
-                )
-            } else {
-                null
+            val timestamps = when {
+                !showTimestamp -> null
+                playerData.paused == true -> null
+                playerData.startTimestamp != null && playerData.endTimestamp != null -> {
+                    DiscordActivity.Timestamps(
+                        start = playerData.startTimestamp,
+                        end = playerData.endTimestamp,
+                    )
+                }
+                else -> DiscordActivity.Timestamps(start = playerData.startTimestamp ?: since)
             }
 
             val buttons = if (showButtons) {
@@ -366,15 +369,16 @@ class DiscordRPCService : Service() {
 
             rpc!!.updateRPC(
                 activity = DiscordActivity(
-                    name = name,
-                    details = details,
-                    state = state,
+                    name = texts.name,
+                    details = texts.details,
+                    state = texts.state,
                     type = 3,
                     timestamps = timestamps,
                     assets = DiscordActivity.Assets(
-                        largeImage = "$MP_PREFIX$imageUrl",
-                        smallImage = "$MP_PREFIX${DiscordScreen.APP.imageUrl}",
-                        smallText = context.stringResource(DiscordScreen.APP.text),
+                        largeImage = largeImage,
+                        largeText = texts.largeText,
+                        smallImage = smallImage,
+                        smallText = if (smallImage != null) appName else null,
                     ),
                     buttons = buttons,
                     metadata = metadata,
@@ -387,20 +391,25 @@ class DiscordRPCService : Service() {
             context: Context,
             playerData: PlayerData = PlayerData(),
         ) {
-            if (rpc == null || playerData.thumbnailUrl == null || playerData.animeId == null) return
+            if (rpc == null || playerData.animeId == null) return
 
             try {
                 val categories = getCategories(context, playerData.animeId)
                 val discordIncognito = isIncognito(context, categories, playerData.incognitoMode)
 
                 val animeTitle = playerData.animeTitle.takeUnless { discordIncognito }
-                val episodeNumber = getFormattedEpisodeNumber(context, playerData, discordIncognito)
+                val rawEpisodeName = playerData.rawEpisodeName.takeUnless { discordIncognito }
+                val numericEpisodeNumber = playerData.numericEpisodeNumber.takeUnless { discordIncognito }
+                val episodeNumber = playerData.episodeNumber.takeUnless { discordIncognito }
                 val (startTime, end) = getTimestamps(playerData)
 
                 withContext(Dispatchers.IO) {
                     val rpcExternalAsset = getRPCExternalAsset(context)
-                    val animeThumbnail =
-                        getDiscordThumbnail(rpcExternalAsset, playerData.thumbnailUrl, discordIncognito)
+                    val animeThumbnail = if (!discordIncognito) {
+                        resolveDiscordExternalAsset(rpcExternalAsset, playerData.thumbnailUrl)
+                    } else {
+                        null
+                    }
 
                     setAnimeScreen(
                         context = context,
@@ -409,12 +418,16 @@ class DiscordRPCService : Service() {
                             paused = playerData.paused,
                             animeTitle = animeTitle,
                             episodeNumber = episodeNumber,
+                            rawEpisodeName = rawEpisodeName,
+                            numericEpisodeNumber = numericEpisodeNumber,
                             thumbnailUrl = animeThumbnail,
                             startTimestamp = startTime,
                             endTimestamp = end,
                         ),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Error setting player activity" }
             }
@@ -437,23 +450,8 @@ class DiscordRPCService : Service() {
             return discordIncognitoMode || incognitoMode || incognitoCategory
         }
 
-        private fun getFormattedEpisodeNumber(
-            context: Context,
-            playerData: PlayerData,
-            discordIncognito: Boolean,
-        ): String? {
-            val connectionPreferences = context.appGraph.connectionPreferences
-            return playerData.episodeNumber?.let {
-                when {
-                    discordIncognito -> null
-                    connectionPreferences.discordShowEpisodeTitle.get() -> it
-                    ceil(it.toDouble()) == floor(it.toDouble()) -> "Episode ${it.toInt()}"
-                    else -> "Episode $it"
-                }
-            }
-        }
-
         private fun getTimestamps(playerData: PlayerData): Pair<Long?, Long?> {
+            if (playerData.paused == true) return Pair(null, null)
             val startTime = playerData.startTimestamp ?: System.currentTimeMillis()
             val end = playerData.endTimestamp
             return Pair(startTime, end)
@@ -471,23 +469,60 @@ class DiscordRPCService : Service() {
                 json = json,
             )
         }
-        private suspend fun getDiscordThumbnail(
+
+        private suspend fun resolveScreenImageAsset(
             discordRpcExternalAsset: DiscordRPCExternalAsset,
-            thumbnailUrl: String?,
-            incognito: Boolean,
+            imageUrl: String,
         ): String? {
-            if (incognito || thumbnailUrl == null) return null
+            return if (imageUrl.startsWith("http://", ignoreCase = true) ||
+                imageUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                resolveDiscordExternalAsset(discordRpcExternalAsset, imageUrl)
+            } else {
+                normalizeDiscordAssetUri(imageUrl)
+            }
+        }
+
+        private suspend fun resolveShushiLogoAsset(
+            client: OkHttpClient,
+            discordRpcExternalAsset: DiscordRPCExternalAsset,
+        ): String? {
+            val reachable = shushiLogoReachable ?: checkPublicUrlReachable(client, SHUSHI_LOGO_URL).also {
+                shushiLogoReachable = it
+            }
+            if (!reachable) return null
+            return resolveDiscordExternalAsset(discordRpcExternalAsset, SHUSHI_LOGO_URL)
+        }
+
+        private suspend fun checkPublicUrlReachable(client: OkHttpClient, url: String): Boolean {
+            return try {
+                val request = Request.Builder().url(url).head().build()
+                client.newCall(request).await().use { it.isSuccessful }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private suspend fun resolveDiscordExternalAsset(
+            discordRpcExternalAsset: DiscordRPCExternalAsset,
+            imageUrl: String?,
+        ): String? {
+            val cleanUrl = imageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (cleanUrl.startsWith("mp:")) return cleanUrl
+            externalAssetCache[cleanUrl]?.let { return it }
 
             return try {
-                discordRpcExternalAsset.getDiscordUri(thumbnailUrl)
-                    ?.takeIf { !it.contains("external/Not Found") }
-                    ?.substringAfter("\"id\": \"")
-                    ?.substringBefore("\"}")
-                    ?.split(EXTERNAL_PREFIX)
-                    ?.getOrNull(1)
-                    ?.let { "$EXTERNAL_PREFIX$it" }
+                val resolved = extractDiscordExternalAssetUri(discordRpcExternalAsset.getDiscordUri(cleanUrl))
+                if (resolved != null) {
+                    externalAssetCache[cleanUrl] = resolved
+                }
+                resolved
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Error getting Discord URI" }
+                logcat(LogPriority.ERROR, e) { "Error getting Discord URI for $cleanUrl" }
                 null
             }
         }

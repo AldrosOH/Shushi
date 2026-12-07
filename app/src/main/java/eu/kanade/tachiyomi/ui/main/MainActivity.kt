@@ -759,6 +759,11 @@ class MainActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         mpvConfig.copyFiles()
+        if (connectionPreferences.enableDiscordRPC.get()) {
+            DiscordRPCService.discordScope.launch(Dispatchers.IO) {
+                DiscordRPCService.clearActivity()
+            }
+        }
     }
     // <-- AM
 

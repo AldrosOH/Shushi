@@ -13,8 +13,6 @@ import dev.zacsweers.metro.Inject
 import eu.kanade.presentation.webview.WebViewScreenContent
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
-import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
-import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
 import eu.kanade.tachiyomi.util.system.WebViewUtil
@@ -100,24 +98,7 @@ class WebViewActivity : BaseActivity() {
                 onClearCookies = this::clearCookies,
             )
         }
-
-        // AM (DISCORD_RPC) -->
-        with(DiscordRPCService) {
-            discordScope.launch(Dispatchers.IO) {
-                setScreen(this@WebViewActivity.applicationContext, DiscordScreen.WEBVIEW)
-            }
-        }
-        // <-- AM (DISCORD_RPC)
     }
-
-    // AM (DISCORD_RPC) -->
-    override fun onDestroy() {
-        super.onDestroy()
-        with(DiscordRPCService) {
-            discordScope.launch(Dispatchers.IO) { setScreen(this@WebViewActivity.applicationContext, lastUsedScreen) }
-        }
-    }
-    // <-- AM (DISCORD_RPC)
 
     override fun onProvideAssistContent(outContent: AssistContent) {
         super.onProvideAssistContent(outContent)

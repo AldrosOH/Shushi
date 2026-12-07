@@ -1084,11 +1084,8 @@ private fun GenreRankingPosterCard(
     anime: HomeAnilistAnime,
     onClick: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val imageUrl = anime.coverImage ?: anime.bannerImage
-    val imageRequest = remember(imageUrl, context) {
-        HomeImageRequests.posterCard(context, imageUrl)
-    }
+    val primaryUrl = anime.coverImage ?: anime.bannerImage
+    val fallbackUrl = anime.bannerImage?.takeIf { it != primaryUrl }
     val cardShape = KurosawCardShape
     val primaryGenre = anime.genres.firstOrNull().orEmpty()
     val formattedScore = remember(anime.averageScore) {
@@ -1104,10 +1101,10 @@ private fun GenreRankingPosterCard(
             .border(1.dp, Color.White.copy(alpha = 0.08f), cardShape)
             .clickable(onClick = onClick),
     ) {
-        AsyncImage(
-            model = imageRequest,
+        PosterCardAsyncImage(
+            primaryUrl = primaryUrl,
+            fallbackUrl = fallbackUrl,
             contentDescription = anime.title,
-            contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
                 .bottomPosterScrim(

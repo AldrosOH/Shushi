@@ -31,7 +31,7 @@ suspend fun AnimeSource?.isNsfw(): Boolean {
     if (this == null || this.isLocalOrStub()) return false
     val sourceUsed = Injekt.get<Context>().appGraph.extensionManager.getLoadedExtensions()
         .find { ext -> ext.sources.any { it.id == this.id } }!!
-    return sourceUsed.contentWarning != ContentWarning.SAFE
+    return sourceUsed.contentWarning == ContentWarning.NSFW
 }
 // <-- AM (DISCORD_RPC)
 

@@ -34,5 +34,19 @@ class DiscordRPC(val token: String, val status: String) {
 
         rpc?.let { discordWebSocket.sendActivity(it) }
     }
+
+    /**
+     * Clears the active Rich Presence without closing the gateway connection.
+     */
+    suspend fun clearRPC() {
+        rpc = Presence(
+            activities = emptyList(),
+            afk = status != "online",
+            since = null,
+            status = status,
+        )
+
+        rpc?.let { discordWebSocket.sendActivity(it) }
+    }
 }
 // <-- AM (DISCORD_RPC)

@@ -25,8 +25,6 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.presentation.more.MoreScreen
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
-import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
-import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.ui.browse.BrowseScreen
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
@@ -97,14 +95,6 @@ data object MoreTab : Tab {
             onClickSettings = { navigator.push(SettingsScreen()) },
             onClickAbout = { navigator.push(SettingsScreen(SettingsScreen.Destination.About)) },
         )
-
-        // AM (DISCORD_RPC) -->
-        LaunchedEffect(Unit) {
-            with(DiscordRPCService) {
-                discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, DiscordScreen.MORE) }
-            }
-        }
-        // <-- AM (DISCORD_RPC)
     }
 }
 

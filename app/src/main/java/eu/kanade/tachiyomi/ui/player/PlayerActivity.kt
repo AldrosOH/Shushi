@@ -317,9 +317,8 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onPause() {
-        updateDiscordRPC(exitingPlayer = false)
-
         if (isInPictureInPictureMode) {
+            updateDiscordRPC(exitingPlayer = false, paused = viewModel.playbackData.value.paused)
             super.onPause()
             return
         }
@@ -329,8 +328,10 @@ class PlayerActivity : BaseActivity() {
         if (isFinishing) {
             viewModel.deletePendingEpisodes()
             viewModel.mpvCommand("stop")
+            updateDiscordRPC(exitingPlayer = true)
         } else {
             viewModel.pause()
+            updateDiscordRPC(exitingPlayer = false, paused = true)
         }
 
         super.onPause()
@@ -339,7 +340,7 @@ class PlayerActivity : BaseActivity() {
     override fun onStop() {
         if (isInPictureInPictureMode && powerManager.isInteractive) {
             viewModel.deletePendingEpisodes()
-        } else if (!isInPictureInPictureMode) {
+        } else if (isFinishing) {
             updateDiscordRPC(exitingPlayer = true)
         }
 
@@ -379,11 +380,11 @@ class PlayerActivity : BaseActivity() {
             }
         }
 
-        updateDiscordRPC(exitingPlayer = false)
+        updateDiscordRPC(exitingPlayer = false, paused = viewModel.playbackData.value.paused)
     }
 
     override fun onResume() {
-        updateDiscordRPC(exitingPlayer = false)
+        updateDiscordRPC(exitingPlayer = false, paused = viewModel.playbackData.value.paused)
 
         if (!viewModel.isPlayerExiting()) {
             super.onResume()
@@ -731,43 +732,43 @@ class PlayerActivity : BaseActivity() {
     private fun updateDiscordRPC(exitingPlayer: Boolean, paused: Boolean = false, position: Int? = null) {
         if (!connectionPreferences.enableDiscordRPC.get()) return
 
+        if (exitingPlayer) {
+            DiscordRPCService.discordScope.launch(Dispatchers.IO) {
+                DiscordRPCService.clearActivity()
+            }
+            return
+        }
+
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                if (!exitingPlayer) {
-                    val playbackData = viewModel.playbackData.value
-                    val stateData = viewModel.stateData.value
-                    if (playbackData.duration == 0) return@launch
+                val playbackData = viewModel.playbackData.value
+                val stateData = viewModel.stateData.value
+                if (playbackData.duration == 0) return@launch
 
-                    val timePos = position?.seconds ?: playbackData.position.seconds
-                    val duration = playbackData.duration.seconds
+                val timePos = position?.seconds ?: playbackData.position.seconds
+                val duration = playbackData.duration.seconds
 
-                    val startTimestamp = Clock.System.now() - timePos
-                    val endTimestamp = startTimestamp + duration
+                val startTimestamp = Clock.System.now() - timePos
+                val endTimestamp = startTimestamp + duration
 
-                    val anime = stateData.currentAnime ?: return@launch
-                    val episode = stateData.currentEpisode ?: return@launch
+                val anime = stateData.currentAnime ?: return@launch
+                val episode = stateData.currentEpisode ?: return@launch
 
-                    DiscordRPCService.setPlayerActivity(
-                        context = this@PlayerActivity,
-                        PlayerData(
-                            incognitoMode = stateData.currentSource?.isNsfw() == true || stateData.incognitoMode,
-                            paused = paused,
-                            animeId = anime.id,
-                            animeTitle = anime.ogTitle,
-                            thumbnailUrl = anime.thumbnailUrl ?: "",
-                            episodeNumber = if (connectionPreferences.discordShowEpisodeTitle.get()) {
-                                episode.name
-                            } else {
-                                episode.episodeNumber.toString()
-                            },
-                            startTimestamp = startTimestamp.toEpochMilliseconds().takeUnless { paused },
-                            endTimestamp = endTimestamp.toEpochMilliseconds().takeUnless { paused },
-                        ),
-                    )
-                } else {
-                    val lastUsedScreen = DiscordRPCService.lastUsedScreen
-                    DiscordRPCService.setScreen(this@PlayerActivity, lastUsedScreen)
-                }
+                DiscordRPCService.setPlayerActivity(
+                    context = this@PlayerActivity,
+                    PlayerData(
+                        incognitoMode = stateData.currentSource?.isNsfw() == true || stateData.incognitoMode,
+                        paused = paused,
+                        animeId = anime.id,
+                        animeTitle = anime.title,
+                        thumbnailUrl = anime.thumbnailUrl ?: "",
+                        episodeNumber = episode.episodeNumber.toString(),
+                        rawEpisodeName = episode.name,
+                        numericEpisodeNumber = episode.episodeNumber,
+                        startTimestamp = startTimestamp.toEpochMilliseconds().takeUnless { paused },
+                        endTimestamp = endTimestamp.toEpochMilliseconds().takeUnless { paused },
+                    ),
+                )
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR) { "Error updating Discord RPC: ${e.message}" }
             }

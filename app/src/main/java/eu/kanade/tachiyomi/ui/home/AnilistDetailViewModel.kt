@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
+import eu.kanade.tachiyomi.data.track.anilist.isPlaceholderEpisodeTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -590,35 +591,40 @@ class AnilistDetailViewModel(
         targetCount: Int,
     ): List<DetailEpisodeUi> {
         val anime = detail.anime
-        if (kitsuMeta.isNotEmpty()) {
-            return buildEpisodesFromKitsuOrPlaceholder(anime, kitsuMeta, targetCount)
-        }
 
         // AniList often attaches Season 1's Crunchyroll streamingEpisodes (e.g. 26 eps) onto later seasons (7/8/11 eps).
         // Only use AniList streamingEpisodes if this is Season 1 or the count matches this season's episode count.
         val trustAniListStreaming = seasonNumber == 1 ||
             (detail.streamingEpisodes.isNotEmpty() && detail.streamingEpisodes.size <= targetCount)
 
-        val byNumber = if (trustAniListStreaming) {
+        val streamByNumber = if (trustAniListStreaming) {
             detail.streamingEpisodes.associateBy { it.number }
         } else {
             emptyMap()
         }
-        val durationText = anime.durationMinutes?.let { "${it}m" }
-        val count = targetCount.coerceAtLeast(1)
+        val kitsuByNumber = kitsuMeta.associateBy { it.number }
+        val count = resolveEffectiveEpisodeCount(anime = anime, targetCount = targetCount, kitsuMeta = kitsuMeta)
+        val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
+        val fallbackThumb = anime.bannerImage ?: anime.coverImage
 
         return (1..count).map { num ->
-            val streamEp = byNumber[num]
+            val meta = kitsuByNumber[num]
+            val streamEp = streamByNumber[num]
+            val metaTitle = meta?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
+            val streamTitle = streamEp?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
+            val resolvedTitle = metaTitle ?: streamTitle ?: "Episode $num"
+            val resolvedThumb = meta?.thumbnail?.takeIf { it.isNotBlank() }
+                ?: streamEp?.thumbnail?.takeIf { it.isNotBlank() }
+                ?: fallbackThumb
+            val resolvedDescription = meta?.synopsis?.takeIf { it.isNotBlank() }
+                ?: if (streamEp == null && num == 1 && anime.description.isNotBlank()) anime.description else null
+
             DetailEpisodeUi(
                 number = num,
-                title = streamEp?.title ?: "Episode $num",
-                thumbnail = streamEp?.thumbnail ?: anime.bannerImage ?: anime.coverImage,
-                durationText = durationText,
-                description = if (streamEp == null && num == 1 && anime.description.isNotBlank()) {
-                    anime.description
-                } else {
-                    null
-                },
+                title = resolvedTitle,
+                thumbnail = resolvedThumb,
+                durationText = meta?.durationMinutes?.let { "${it}m" } ?: fallbackDuration,
+                description = resolvedDescription,
             )
         }
     }

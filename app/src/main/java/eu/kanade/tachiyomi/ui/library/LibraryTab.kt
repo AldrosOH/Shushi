@@ -34,8 +34,6 @@ import eu.kanade.presentation.library.components.LibraryContent
 import eu.kanade.presentation.library.components.LibraryToolbar
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
-import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
-import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
 import eu.kanade.tachiyomi.data.library.LibraryUpdateWorker
 import eu.kanade.tachiyomi.ui.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.browse.BrowseScreen
@@ -158,9 +156,6 @@ data object LibraryTab : Tab {
         )
 
         LaunchedEffect(Unit) {
-            with(DiscordRPCService) {
-                discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, DiscordScreen.LIBRARY) }
-            }
             launch { queryEvent.receiveAsFlow().collect(viewModel::updateSearchQuery) }
             launch { requestRefreshEvent.receiveAsFlow().collectLatest { viewModel.refresh() } }
         }

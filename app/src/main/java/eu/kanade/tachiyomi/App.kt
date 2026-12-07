@@ -43,6 +43,7 @@ import eu.kanade.tachiyomi.data.coil.AnimeKeyer
 import eu.kanade.tachiyomi.data.coil.BufferedSourceFetcher
 import eu.kanade.tachiyomi.data.coil.CoverRequestInterceptor
 import eu.kanade.tachiyomi.data.coil.ExtensionIconFetcher
+import eu.kanade.tachiyomi.data.coil.ImageRetryInterceptor
 import eu.kanade.tachiyomi.data.coil.InstalledExtensionIconKeyer
 import eu.kanade.tachiyomi.data.coil.InstalledSourceIconKeyer
 import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
@@ -70,6 +71,7 @@ import mihon.core.metro.AppCoroutineScope
 import mihon.core.metro.GraphProvider
 import mihon.core.migration.Migration
 import mihon.core.migration.Migrator
+import okhttp3.Dispatcher
 import okio.Path.Companion.toOkioPath
 import org.conscrypt.Conscrypt
 import tachiyomi.cast.CastManager
@@ -235,7 +237,17 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
     override fun newImageLoader(context: Context): ImageLoader {
         return ImageLoader.Builder(this).apply {
-            val callFactoryLazy = lazy { networkHelper.value.client }
+            val callFactoryLazy = lazy {
+                networkHelper.value.client.newBuilder()
+                    .dispatcher(
+                        Dispatcher().apply {
+                            maxRequests = 64
+                            maxRequestsPerHost = 10
+                        },
+                    )
+                    .retryOnConnectionFailure(true)
+                    .build()
+            }
             val coverCache = coverCache.value
             val sourceManager = sourceManager.value
             components {
@@ -260,6 +272,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 // <-- AM
                 // Interceptor
                 add(CoverRequestInterceptor())
+                add(ImageRetryInterceptor())
                 // AM -->
                 add(ThumbnailRequestInterceptor())
                 // <-- AM
@@ -284,7 +297,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             if (networkPreferences.verboseLogging.get()) logger(DebugLogger())
 
             // Coil spawns a new thread for every image load by default
-            fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(8))
+            fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(12))
             decoderCoroutineContext(Dispatchers.IO.limitedParallelism(4))
         }
             .build()

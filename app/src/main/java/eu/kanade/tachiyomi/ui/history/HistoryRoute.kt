@@ -17,8 +17,6 @@ import eu.kanade.presentation.history.HistoryScreen
 import eu.kanade.presentation.history.components.HistoryDeleteAllDialog
 import eu.kanade.presentation.history.components.HistoryDeleteDialog
 import eu.kanade.presentation.util.Screen
-import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
-import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
 import eu.kanade.tachiyomi.ui.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.browse.migration.season.MigrateSeasonSelectScreen
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
@@ -149,14 +147,6 @@ object HistoryRoute : Screen() {
             }
         }
         // <-- AM
-
-        LaunchedEffect(Unit) {
-            // AM (DISCORD_RPC) -->
-            with(DiscordRPCService) {
-                discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, DiscordScreen.HISTORY) }
-            }
-            // <-- AM (DISCORD_RPC)
-        }
     }
 
     suspend fun openEpisode(context: Context, episode: Episode?, snackbarHostState: SnackbarHostState) {

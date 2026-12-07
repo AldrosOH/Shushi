@@ -139,9 +139,11 @@ class ExternalIntents(
                         incognitoMode = source.isNsfw() || basePreferences.incognitoMode.get(),
                         animeId = anime.id,
                         // AM (CUSTOM_INFORMATION) -->
-                        animeTitle = anime.ogTitle,
+                        animeTitle = anime.title,
                         // <-- AM (CUSTOM_INFORMATION)
                         episodeNumber = episode.episodeNumber.toString(),
+                        rawEpisodeName = episode.name,
+                        numericEpisodeNumber = episode.episodeNumber,
                         thumbnailUrl = anime.thumbnailUrl,
                     ),
                 )
@@ -451,7 +453,7 @@ class ExternalIntents(
 
         // AM (DISCORD_RPC) -->
         with(DiscordRPCService) {
-            discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, lastUsedScreen) }
+            discordScope.launch(Dispatchers.IO) { clearActivity() }
         }
         // <-- AM (DISCORD_RPC)
 

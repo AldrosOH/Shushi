@@ -17,7 +17,7 @@ const val RICH_PRESENCE_APPLICATION_ID = "952899285983326208"
 
 // Constant for buttons list
 const val DOWNLOAD_BUTTON_LABEL = "Download"
-const val DOWNLOAD_BUTTON_URL = "https://github.com/animiruorg/Animiru"
+const val DOWNLOAD_BUTTON_URL = "https://github.com/AldrosOH/Shushi/releases/latest"
 const val DISCORD_BUTTON_LABEL = "Discord"
 const val DISCORD_BUTTON_URL = "https://discord.gg/yDuHDMwxhv"
 
@@ -153,6 +153,8 @@ data class PlayerData(
     val animeId: Long? = null,
     val animeTitle: String? = null,
     val episodeNumber: String? = null,
+    val rawEpisodeName: String? = null,
+    val numericEpisodeNumber: Double? = null,
     val thumbnailUrl: String? = null,
     val startTimestamp: Long? = null,
     val endTimestamp: Long? = null,
@@ -160,7 +162,7 @@ data class PlayerData(
 
 // Enum class for standard Rich Presence in-app screens
 enum class DiscordScreen(val text: StringResource, val details: StringResource, val imageUrl: String) {
-    APP(MR.strings.app_name, AMMR.strings.browsing, ANIMIRU_IMAGE_URL),
+    APP(MR.strings.app_name, AMMR.strings.browsing, SHUSHI_LOGO_URL),
     LIBRARY(MR.strings.label_library, AMMR.strings.browsing, LIBRARY_IMAGE_URL),
     UPDATES(MR.strings.label_recent_updates, AMMR.strings.scrolling, UPDATES_IMAGE_URL),
     HISTORY(MR.strings.label_recent_manga, AMMR.strings.scrolling, HISTORY_IMAGE_URL),
@@ -171,7 +173,7 @@ enum class DiscordScreen(val text: StringResource, val details: StringResource, 
 }
 
 // Constants for standard Rich Presence image urls
-private const val ANIMIRU_IMAGE_URL = "emojis/1247521756898398269.webp?quality=lossless"
+internal const val SHUSHI_LOGO_URL = "https://raw.githubusercontent.com/AldrosOH/Shushi/main/.github/assets/logo.png"
 private const val LIBRARY_IMAGE_URL = "emojis/1247521758966317158.webp?quality=lossless"
 private const val UPDATES_IMAGE_URL = "emojis/1247521763571794030.webp?quality=lossless"
 private const val HISTORY_IMAGE_URL = "emojis/1247521754264506378.webp?quality=lossless"

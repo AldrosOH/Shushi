@@ -14,7 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import eu.kanade.tachiyomi.data.coil.HomeImageRequests
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
+import kotlinx.coroutines.delay
 
 internal val KurosawSurfaceBg = Color(0xFF17181E)
 internal val KurosawCardShape = RoundedCornerShape(8.dp)
@@ -65,6 +71,56 @@ internal fun Modifier.bottomPosterScrim(
     }
 }
 
+private const val MAX_POSTER_UI_RETRIES = 2
+
+/**
+ * Loads a poster card image with automatic delayed retry on transient errors and fallback to
+ * [fallbackUrl] so failed network bursts don't stay blank until navigating away and back.
+ */
+@Composable
+internal fun PosterCardAsyncImage(
+    primaryUrl: String?,
+    fallbackUrl: String?,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var useFallback by remember(primaryUrl, fallbackUrl) { mutableStateOf(false) }
+    var retryAttempt by remember(primaryUrl, fallbackUrl) { mutableIntStateOf(0) }
+    var pendingRetry by remember(primaryUrl, fallbackUrl) { mutableStateOf(false) }
+
+    val activeUrl = if (useFallback && !fallbackUrl.isNullOrBlank()) fallbackUrl else primaryUrl
+
+    LaunchedEffect(pendingRetry, retryAttempt, activeUrl) {
+        if (!pendingRetry || activeUrl.isNullOrBlank()) return@LaunchedEffect
+        val backoffMs = if (retryAttempt == 0) 450L else 1100L
+        delay(backoffMs)
+        pendingRetry = false
+        retryAttempt++
+    }
+
+    val imageRequest = remember(activeUrl, retryAttempt, context) {
+        HomeImageRequests.posterCard(context, activeUrl)
+    }
+
+    AsyncImage(
+        model = imageRequest,
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        onError = {
+            if (!activeUrl.isNullOrBlank()) {
+                if (retryAttempt < MAX_POSTER_UI_RETRIES) {
+                    pendingRetry = true
+                } else if (!useFallback && !fallbackUrl.isNullOrBlank() && fallbackUrl != activeUrl) {
+                    useFallback = true
+                    retryAttempt = 0
+                }
+            }
+        },
+        modifier = modifier,
+    )
+}
+
 @Composable
 internal fun KurosawPosterCard(
     anime: HomeAnilistAnime,
@@ -72,11 +128,8 @@ internal fun KurosawPosterCard(
     modifier: Modifier = Modifier,
     topEndOverlay: (@Composable BoxScope.() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
-    val imageUrl = anime.coverImage ?: anime.bannerImage
-    val imageRequest = remember(imageUrl, context) {
-        HomeImageRequests.posterCard(context, imageUrl)
-    }
+    val primaryUrl = anime.coverImage ?: anime.bannerImage
+    val fallbackUrl = anime.bannerImage?.takeIf { it != primaryUrl }
     val subtitle = remember(anime.year, anime.genres) {
         listOfNotNull(
             anime.year?.toString(),
@@ -91,10 +144,10 @@ internal fun KurosawPosterCard(
             .border(1.dp, KurosawCardBorderColor, KurosawCardShape)
             .clickable(onClick = onClick),
     ) {
-        AsyncImage(
-            model = imageRequest,
+        PosterCardAsyncImage(
+            primaryUrl = primaryUrl,
+            fallbackUrl = fallbackUrl,
             contentDescription = anime.title,
-            contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
                 .bottomPosterScrim(),

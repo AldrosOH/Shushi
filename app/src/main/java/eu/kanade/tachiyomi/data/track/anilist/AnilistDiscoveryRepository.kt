@@ -997,7 +997,8 @@ class AnilistDiscoveryRepository(
 
     /**
      * Fetches accurate per-season episode titles, thumbnails, durations, and synopses.
-     * Queries Taizen's single-request episodeList first for speed, falling back to parallel Kitsu pages.
+     * Queries Taizen and AniZip in parallel and merges results so long series (>50 eps)
+     * and newer seasonal shows aren't truncated, falling back to paginated Kitsu pages if needed.
      */
     suspend fun getSeasonEpisodesMetadata(
         anime: HomeAnilistAnime,
@@ -1007,28 +1008,54 @@ class AnilistDiscoveryRepository(
             kitsuEpisodesCache[anime.id]?.let { return@withContext it }
         }
 
-        val taizenEpisodes = fetchTaizenEpisodesMetadata(anime)
-        if (taizenEpisodes.isNotEmpty()) {
-            kitsuEpisodesCache[anime.id] = taizenEpisodes
-            return@withContext taizenEpisodes
+        val (taizenEpisodes, aniZipEpisodes) = coroutineScope {
+            val taizenDeferred = async { fetchTaizenEpisodesMetadata(anime) }
+            val aniZipDeferred = async { fetchAniZipEpisodesMetadata(anime) }
+            taizenDeferred.await() to aniZipDeferred.await()
         }
 
-        val kitsuAnimeId = resolveKitsuAnimeId(anime) ?: return@withContext emptyList()
+        var merged = mergeEpisodeMetadata(taizenEpisodes, aniZipEpisodes)
+        val isReleasing = anime.status == "RELEASING"
+
+        if (needsMoreEpisodeMetadata(merged, anime.episodes, isReleasing)) {
+            val kitsuEpisodes = fetchAllKitsuEpisodesMetadata(
+                anime = anime,
+                existingMerged = merged,
+            )
+            merged = mergeEpisodeMetadata(merged, kitsuEpisodes)
+        }
+
+        if (merged.isNotEmpty()) {
+            kitsuEpisodesCache[anime.id] = merged
+        }
+        merged
+    }
+
+    private suspend fun fetchAllKitsuEpisodesMetadata(
+        anime: HomeAnilistAnime,
+        existingMerged: List<KitsuEpisodeMeta>,
+    ): List<KitsuEpisodeMeta> {
+        val kitsuAnimeId = resolveKitsuAnimeId(anime) ?: return emptyList()
         val collected = mutableListOf<KitsuEpisodeMeta>()
+        val startOffset = contiguousCoveredPrefix(existingMerged).coerceAtLeast(0)
 
         try {
-            val firstPage = fetchKitsuEpisodePage(kitsuAnimeId, offset = 0)
+            val (firstPage, totalCount) = fetchKitsuEpisodePageWithCount(kitsuAnimeId, offset = startOffset)
             collected.addAll(firstPage)
 
-            if (firstPage.size >= 20) {
-                val extraPages = coroutineScope {
-                    (1..5).map { pageIdx ->
-                        async {
-                            fetchKitsuEpisodePage(kitsuAnimeId, offset = pageIdx * 20)
-                        }
-                    }.awaitAll()
+            if (firstPage.size >= KITSU_PAGE_LIMIT) {
+                val maxEpisodeCap = minOf(totalCount ?: MAX_KITSU_EPISODES, MAX_KITSU_EPISODES)
+                val remainingOffsets = ((startOffset + KITSU_PAGE_LIMIT) until maxEpisodeCap step KITSU_PAGE_LIMIT)
+                    .toList()
+                for (offsetChunk in remainingOffsets.chunked(5)) {
+                    val pages = coroutineScope {
+                        offsetChunk.map { offset ->
+                            async { fetchKitsuEpisodePageWithCount(kitsuAnimeId, offset).first }
+                        }.awaitAll()
+                    }
+                    pages.forEach { collected.addAll(it) }
+                    if (pages.any { it.size < KITSU_PAGE_LIMIT }) break
                 }
-                extraPages.forEach { collected.addAll(it) }
             }
         } catch (e: CancellationException) {
             throw e
@@ -1036,11 +1063,56 @@ class AnilistDiscoveryRepository(
             // Fall back to already collected items or empty list
         }
 
-        val sorted = collected.distinctBy { it.number }.sortedBy { it.number }
-        if (sorted.isNotEmpty()) {
-            kitsuEpisodesCache[anime.id] = sorted
+        return collected
+    }
+
+    private suspend fun fetchAniZipEpisodesMetadata(anime: HomeAnilistAnime): List<KitsuEpisodeMeta> {
+        val byAnilist = fetchAniZipFromUrl("https://api.ani.zip/mappings?anilist_id=${anime.id}")
+        if (byAnilist.isNotEmpty()) return byAnilist
+        val malId = anime.idMal ?: return emptyList()
+        return fetchAniZipFromUrl("https://api.ani.zip/mappings?mal_id=$malId")
+    }
+
+    private suspend fun fetchAniZipFromUrl(url: String): List<KitsuEpisodeMeta> {
+        return try {
+            val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+            val episodesObj = json.parseToJsonElement(body).jsonObject["episodes"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject
+                ?: return emptyList()
+
+            episodesObj.entries.mapNotNull { (key, elem) ->
+                val epNum = key.toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+                val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+                val titleObj = obj["title"]?.takeIf { it !is JsonNull }?.jsonObject
+                val title = listOf("en", "x-jat", "ja").firstNotNullOfOrNull { lang ->
+                    titleObj?.get(lang)?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                } ?: "Episode $epNum"
+                val image = obj["image"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                val runtime = (obj["runtime"] ?: obj["length"])
+                    ?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                val overview = (obj["overview"] ?: obj["summary"])
+                    ?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+
+                KitsuEpisodeMeta(
+                    number = epNum,
+                    title = title,
+                    thumbnail = image,
+                    durationMinutes = runtime,
+                    synopsis = overview,
+                )
+            }.sortedBy { it.number }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
         }
-        sorted
     }
 
     private suspend fun fetchTaizenEpisodesMetadata(anime: HomeAnilistAnime): List<KitsuEpisodeMeta> {
@@ -1098,15 +1170,19 @@ class AnilistDiscoveryRepository(
         }
     }
 
-    private suspend fun fetchKitsuEpisodePage(kitsuAnimeId: String, offset: Int): List<KitsuEpisodeMeta> {
+    private suspend fun fetchKitsuEpisodePageWithCount(
+        kitsuAnimeId: String,
+        offset: Int,
+    ): Pair<List<KitsuEpisodeMeta>, Int?> {
         return try {
             val url = "https://kitsu.io/api/edge/episodes" +
                 "?filter[mediaType]=Anime&filter[mediaId]=$kitsuAnimeId" +
-                "&page[limit]=20&page[offset]=$offset&sort=number"
+                "&page[limit]=$KITSU_PAGE_LIMIT&page[offset]=$offset&sort=number"
             val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
             val root = json.parseToJsonElement(body).jsonObject
-            val dataArr = root["data"]?.jsonArray ?: return emptyList()
-            dataArr.mapNotNull { elem ->
+            val totalCount = root["meta"]?.jsonObject?.get("count")?.jsonPrimitive?.intOrNull
+            val dataArr = root["data"]?.jsonArray ?: return emptyList<KitsuEpisodeMeta>() to totalCount
+            val items = dataArr.mapNotNull { elem ->
                 val attrs = elem.jsonObject["attributes"]?.jsonObject ?: return@mapNotNull null
                 val num = attrs["number"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
                 val title = attrs["canonicalTitle"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
@@ -1130,11 +1206,17 @@ class AnilistDiscoveryRepository(
                     synopsis = synopsis,
                 )
             }
+            items to totalCount
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            emptyList()
+            emptyList<KitsuEpisodeMeta>() to null
         }
+    }
+
+    private companion object {
+        const val KITSU_PAGE_LIMIT = 20
+        const val MAX_KITSU_EPISODES = 2000
     }
 
     private suspend fun resolveKitsuAnimeId(anime: HomeAnilistAnime): String? {

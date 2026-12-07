@@ -23,10 +23,10 @@
   - **Continue Watching** row right below Featured Anime with cross-extension deduplication by anime title, watched progress bar, remaining time, direct playback resume, and quick dismiss
   - **Special For You**, **Top Weekly / Monthly / All-Time Animes & Movies**, **Top Genre Animes**, **Trending Now**, and **Most Popular**
 - **Explore Catalog**: Browse and filter AniList anime by query, year, season, genres, studio, format, airing status, and sort order.
-- **Anime Detail & Multi-Season Support**: Season-chain navigation, accurate movie and finite-season episode counts, Kitsu/Taizen episode metadata enrichment, trailer playback, relations, and one-tap streaming across installed sources.
+- **Anime Detail & Multi-Season Support**: Season-chain navigation, accurate movie and finite-season episode counts, AniZip/Taizen/Kitsu episode metadata & preview enrichment, trailer playback, relations, and one-tap streaming across installed sources.
 - **Built-in Extension & Source Support**: Preinstalls the `AniPM` extension (`eu.kanade.tachiyomi.animeextension.en.anipm`) on first launch alongside full Aniyomi-compatible extension support.
 - **mpv-android Player & Cast**: Hardware-accelerated playback, readable quality tier selector (`4K`, `FULL HD`, `HD`, `MID`, `LOW`), external & internal subtitle/audio tracks, chapters, sleep timer, playback speed presets, and Chromecast support.
-- **Tracking & Library Management**: Sync progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka; local backups; categories; and Discord Rich Presence.
+- **Tracking & Library Management**: Sync progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka; local backups; categories; and `Watching Shushi` Discord Rich Presence with episode details and live playback progress.
 
 ---
 

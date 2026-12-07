@@ -448,7 +448,11 @@ class PlayerViewModel(
             propFlow<Int>("duration")
                 .filterNotNull()
                 .onEach { v ->
+                    val previousDuration = playbackData.value.duration
                     updatePlaybackData { it.copy(duration = v) }
+                    if (v > 0 && previousDuration <= 0) {
+                        _eventFlow.emit(Event.UpdateDiscordRPC(playbackData.value.paused))
+                    }
                 }
                 .launchIn(viewModelScope)
 

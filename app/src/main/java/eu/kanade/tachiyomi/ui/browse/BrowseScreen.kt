@@ -25,8 +25,6 @@ import eu.kanade.presentation.browse.ExtensionScreen
 import eu.kanade.presentation.browse.SourceOptionsDialog
 import eu.kanade.presentation.browse.SourcesScreen
 import eu.kanade.presentation.util.Screen
-import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
-import eu.kanade.tachiyomi.data.connection.discord.DiscordScreen
 import eu.kanade.tachiyomi.extension.model.Extension
 import eu.kanade.tachiyomi.ui.browse.extension.ExtensionsViewModel
 import eu.kanade.tachiyomi.ui.browse.extension.details.ExtensionDetailsScreen
@@ -160,9 +158,6 @@ class BrowseScreen(
         }
 
         LaunchedEffect(Unit) {
-            with(DiscordRPCService) {
-                discordScope.launch(Dispatchers.IO) { setScreen(context.applicationContext, DiscordScreen.BROWSE) }
-            }
             (context as? MainActivity)?.ready = true
         }
     }
