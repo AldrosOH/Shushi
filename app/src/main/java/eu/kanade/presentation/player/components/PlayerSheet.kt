@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -91,6 +92,7 @@ fun PlayerSheet(
     }
     val maxHeight = LocalConfiguration.current.screenHeightDp.dp * .95f
 
+    var anchorsInitialized by remember { mutableStateOf(false) }
     var backgroundAlpha by remember { mutableFloatStateOf(0f) }
     val alpha by animateFloatAsState(
         backgroundAlpha,
@@ -112,17 +114,21 @@ fun PlayerSheet(
     LaunchedEffect(dismissEvent) {
         if (dismissEvent) {
             backgroundAlpha = 0f
-            anchoredDraggableState.animateTo(1)
-            onDismissRequest()
+            if (anchorsInitialized) {
+                anchoredDraggableState.animateTo(1)
+            }
+            latestOnDismissRequest()
         }
     }
 
-    val internalOnDismissRequest = {
-        if (anchoredDraggableState.currentValue == 0) {
+    val internalOnDismissRequest: () -> Unit = {
+        if (anchorsInitialized && anchoredDraggableState.currentValue == 0) {
             scope.launch {
                 backgroundAlpha = 0f
                 anchoredDraggableState.animateTo(1)
             }
+        } else {
+            latestOnDismissRequest()
         }
     }
     Box(
@@ -135,11 +141,14 @@ fun PlayerSheet(
             .fillMaxSize()
             .background(Color.Black.copy(alpha))
             .onSizeChanged {
-                val anchors = DraggableAnchors {
-                    0 at 0f
-                    1 at it.height.toFloat()
+                if (it.height > 0) {
+                    val anchors = DraggableAnchors {
+                        0 at 0f
+                        1 at it.height.toFloat()
+                    }
+                    anchoredDraggableState.updateAnchors(anchors)
+                    anchorsInitialized = true
                 }
-                anchoredDraggableState.updateAnchors(anchors)
             },
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -180,7 +189,7 @@ fun PlayerSheet(
             tonalElevation = tonalElevation,
             content = {
                 BackHandler(
-                    enabled = anchoredDraggableState.targetValue == 0,
+                    enabled = true,
                     onBack = internalOnDismissRequest,
                 )
                 content()
@@ -191,8 +200,13 @@ fun PlayerSheet(
             backgroundAlpha = 0.5f
         }
 
+        LaunchedEffect(anchorsInitialized) {
+            if (anchorsInitialized) {
+                anchoredDraggableState.animateTo(0)
+            }
+        }
+
         LaunchedEffect(anchoredDraggableState) {
-            scope.launch { anchoredDraggableState.animateTo(0) }
             snapshotFlow { anchoredDraggableState.currentValue }
                 .drop(1)
                 .filter { it == 1 }

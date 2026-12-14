@@ -39,6 +39,7 @@ object SettingsAppearanceScreen : SearchableSettings {
 
         return listOf(
             getDisplayGroup(uiPreferences = uiPreferences),
+            getEffectsGroup(uiPreferences = uiPreferences),
             // AM -->
             getEntryGroup(uiPreferences = uiPreferences),
             // <-- AM
@@ -108,6 +109,33 @@ object SettingsAppearanceScreen : SearchableSettings {
                         stringResource(MR.strings.relative_time_today),
                         formattedDateNow,
                     ),
+                ),
+            ),
+        )
+    }
+
+    @Composable
+    private fun getEffectsGroup(
+        uiPreferences: UiPreferences,
+    ): Preference.PreferenceGroup {
+        val transparencyEnabled by uiPreferences.navBarTransparencyEnabled.collectAsState()
+        val opacity by uiPreferences.navBarTransparencyOpacity.collectAsState()
+
+        return Preference.PreferenceGroup(
+            title = "Effects",
+            preferenceItems = listOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = uiPreferences.navBarTransparencyEnabled,
+                    title = "Transparency effects",
+                    subtitle = "Enable frosted glass blur on the bottom navigation bar",
+                ),
+                Preference.PreferenceItem.SliderPreference(
+                    preference = uiPreferences.navBarTransparencyOpacity,
+                    title = "Bottom bar opacity",
+                    subtitle = "$opacity%",
+                    valueText = { "$it%" },
+                    valueRange = 10..95,
+                    visible = transparencyEnabled,
                 ),
             ),
         )

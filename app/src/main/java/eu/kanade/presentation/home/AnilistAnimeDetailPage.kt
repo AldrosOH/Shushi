@@ -3,7 +3,10 @@ package eu.kanade.presentation.home
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -12,6 +15,7 @@ import android.webkit.WebViewClient
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -45,6 +49,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,13 +59,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,11 +78,17 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -97,6 +112,8 @@ import eu.kanade.tachiyomi.ui.home.DetailEpisodeUi
 import eu.kanade.tachiyomi.ui.home.DetailTab
 import eu.kanade.tachiyomi.ui.home.SourceStreamMatch
 import eu.kanade.tachiyomi.util.system.isLikelyNoInternetError
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.ArrowBack
 import mihon.icons.materialsymbols.automirroredrounded.FormatListBulleted
@@ -107,13 +124,22 @@ import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Info
+import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.rounded.Share
 import mihon.icons.materialsymbols.roundedfilled.Layers
+import mihon.icons.materialsymbols.roundedfilled.Pause
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+import mihon.icons.materialsymbols.roundedfilled.VolumeOff
+import mihon.icons.materialsymbols.roundedfilled.VolumeUp
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.theme.SfProFontFamily
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Calendar
 import java.util.Locale
+import androidx.compose.ui.geometry.Size as ComposeSize
 import mihon.icons.materialsymbols.roundedfilled.Bookmark as FilledBookmark
 import mihon.icons.materialsymbols.roundedfilled.Favorite as FilledFavorite
 import mihon.icons.materialsymbols.roundedfilled.Star as FilledStar
@@ -130,6 +156,7 @@ fun AnilistAnimeDetailPage(
     onRetry: () -> Unit,
     onSelectTab: (DetailTab) -> Unit,
     onSelectSeason: (Int) -> Unit,
+    onEpisodeVisible: (Int) -> Unit = {},
     onClickContinueOrWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
     onToggleLike: () -> Unit,
@@ -231,8 +258,18 @@ fun AnilistAnimeDetailPage(
                         state.detail?.relations.orEmpty().chunked(relationColumns)
                     }
                     var sortNewestFirst by remember(anime.id) { mutableStateOf(false) }
-                    val displayedEpisodes = remember(state.episodes, sortNewestFirst) {
-                        if (sortNewestFirst) state.episodes.reversed() else state.episodes
+                    var episodeSearchQuery by remember(anime.id, state.selectedSeasonIndex) { mutableStateOf("") }
+                    val displayedEpisodes = remember(state.episodes, sortNewestFirst, episodeSearchQuery) {
+                        val q = episodeSearchQuery.trim()
+                        val filtered = if (q.isEmpty()) {
+                            state.episodes
+                        } else {
+                            state.episodes.filter { ep ->
+                                ep.number.toString().contains(q, ignoreCase = true) ||
+                                    ep.title.contains(q, ignoreCase = true)
+                            }
+                        }
+                        if (sortNewestFirst) filtered.reversed() else filtered
                     }
 
                     LazyColumn(
@@ -287,6 +324,15 @@ fun AnilistAnimeDetailPage(
                                     }
                                 }
 
+                                if (state.episodes.isNotEmpty()) {
+                                    item(key = "detail_episode_search_bar") {
+                                        KurosawEpisodeSearchBar(
+                                            query = episodeSearchQuery,
+                                            onQueryChange = { episodeSearchQuery = it },
+                                        )
+                                    }
+                                }
+
                                 if (state.isLoadingSeasonEpisodes) {
                                     item(key = "episodes_loading_bar") {
                                         LinearProgressIndicator(
@@ -337,6 +383,9 @@ fun AnilistAnimeDetailPage(
                                         key = { "detail_ep_${state.selectedSeasonIndex}_${it.number}" },
                                         contentType = { "episode_row" },
                                     ) { ep ->
+                                        androidx.compose.runtime.LaunchedEffect(state.selectedSeasonIndex, ep.number) {
+                                            onEpisodeVisible(ep.number)
+                                        }
                                         KurosawEpisodeRowCard(
                                             episode = ep,
                                             anime = anime,
@@ -491,54 +540,11 @@ private fun KurosawDetailHeader(
                 .background(HomeBackground),
         ) {
             if (isPlayingTrailer && hasYoutubeTrailer) {
-                YouTubeTrailerWebView(
+                YouTubeNativeTrailerWebView(
                     videoId = trailer!!.id,
+                    onClose = onToggleTrailerPlay,
                     modifier = Modifier.fillMaxSize(),
                 )
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(top = 8.dp, end = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Surface(
-                        onClick = {
-                            val intent = Intent(
-                                Intent.ACTION_VIEW,
-                                Uri.parse("https://www.youtube.com/watch?v=${trailer.id}"),
-                            )
-                            runCatching { context.startActivity(intent) }
-                        },
-                        shape = CircleShape,
-                        color = Color(0xCC12141B),
-                        border = BorderStroke(1.dp, DetailButtonBorder),
-                    ) {
-                        Text(
-                            text = stringResource(AMMR.strings.detail_open_youtube),
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
-                    }
-                    Surface(
-                        onClick = onToggleTrailerPlay,
-                        shape = CircleShape,
-                        color = Color(0xCC12141B),
-                        border = BorderStroke(1.dp, DetailButtonBorder),
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = MaterialSymbols.Rounded.Close,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                }
             } else {
                 SeamlessHeroArtwork(
                     model = backdropRequest,
@@ -584,10 +590,10 @@ private fun KurosawDetailHeader(
                     }
                 }
 
-                // Bottom-left anime logo with tap-to-toggle text fade
+                // Bottom-center anime logo with tap-to-toggle text fade
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                         .clickable(
@@ -597,7 +603,7 @@ private fun KurosawDetailHeader(
                         ) {
                             showTextTitle = !showTextTitle
                         },
-                    contentAlignment = Alignment.BottomStart,
+                    contentAlignment = Alignment.BottomCenter,
                 ) {
                     Text(
                         text = anime.title,
@@ -605,6 +611,7 @@ private fun KurosawDetailHeader(
                         fontSize = if (isWide) 28.sp else 24.sp,
                         fontWeight = FontWeight.Bold,
                         lineHeight = if (isWide) 33.sp else 29.sp,
+                        textAlign = TextAlign.Center,
                         maxLines = if (showTextTitle) 3 else 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.alpha(textAlpha),
@@ -626,7 +633,7 @@ private fun KurosawDetailHeader(
                             model = logoRequest,
                             contentDescription = anime.title,
                             contentScale = ContentScale.Fit,
-                            alignment = Alignment.BottomStart,
+                            alignment = Alignment.BottomCenter,
                             onSuccess = { logoReady = true },
                             onError = { logoFailed = true },
                             modifier = Modifier
@@ -1010,8 +1017,9 @@ internal fun DetailCircleAction(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun YouTubeTrailerWebView(
+private fun YouTubeNativeTrailerWebView(
     videoId: String,
+    onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1026,52 +1034,173 @@ private fun YouTubeTrailerWebView(
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.userAgentString = settings.userAgentString
+                .replace("; wv)", ")")
+                .replace("Version/4.0 ", "")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    return false
-                }
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean = false
             }
         }
     }
 
     DisposableEffect(videoId) {
-        val embedHtml = """
-            <!DOCTYPE html>
-            <html>
-              <head>
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <style>
-                  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
-                  iframe { width: 100%; height: 100%; border: 0; }
-                </style>
-              </head>
-              <body>
-                <iframe
-                  src="https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0&modestbranding=1"
-                  allow="autoplay; encrypted-media; picture-in-picture"
-                  allowfullscreen>
-                </iframe>
-              </body>
-            </html>
-        """.trimIndent()
-        webView.loadDataWithBaseURL(
-            "https://www.youtube.com",
-            embedHtml,
-            "text/html",
-            "UTF-8",
-            null,
-        )
+        val embedUrl = "https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
+        webView.loadUrl(embedUrl, mapOf("Referer" to "https://anilist.co/"))
         onDispose {
             webView.stopLoading()
             webView.destroy()
         }
     }
 
-    AndroidView(
-        factory = { webView },
-        modifier = modifier,
-    )
+    Box(modifier = modifier.background(Color.Black)) {
+        AndroidView(
+            factory = { webView },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 8.dp, end = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Surface(
+                onClick = {
+                    val intent = Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://www.youtube.com/watch?v=$videoId"),
+                    )
+                    runCatching { context.startActivity(intent) }
+                },
+                shape = CircleShape,
+                color = Color(0xCC12141B),
+                border = BorderStroke(1.dp, DetailButtonBorder),
+            ) {
+                Text(
+                    text = stringResource(AMMR.strings.detail_open_youtube),
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+            Surface(
+                onClick = onClose,
+                shape = CircleShape,
+                color = Color(0xCC12141B),
+                border = BorderStroke(1.dp, DetailButtonBorder),
+                modifier = Modifier.size(32.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Close,
+                        contentDescription = "Close trailer",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatCountdownLabel(airingAtEpochSec: Long?): String {
+    if (airingAtEpochSec == null) return "Soon"
+    val nowSec = System.currentTimeMillis() / 1000L
+    val diff = (airingAtEpochSec - nowSec).coerceAtLeast(0L)
+    val days = diff / 86_400L
+    val hours = (diff % 86_400L) / 3_600L
+    val mins = (diff % 3_600L) / 60L
+    return when {
+        days > 0 -> "in ${days}d ${hours}h"
+        hours > 0 -> "in ${hours}h ${mins}m"
+        mins > 0 -> "in ${mins}m"
+        else -> "Airing soon"
+    }
+}
+
+@Composable
+private fun ChristmasPresentBoxBackground(modifier: Modifier = Modifier) {
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            // Festive crimson gift-wrap gradient
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFFB91C1C), Color(0xFF7F1D1D), Color(0xFF450A0A)),
+                ),
+            )
+
+            // Subtle diagonal gift-wrap stripes
+            val stripeWidth = w * 0.04f
+            var x = -h
+            while (x < w + h) {
+                drawLine(
+                    color = Color.White.copy(alpha = 0.06f),
+                    start = Offset(x, 0f),
+                    end = Offset(x + h, h),
+                    strokeWidth = stripeWidth,
+                )
+                x += w * 0.14f
+            }
+
+            // Gold ribbon cross
+            val ribbonW = w * 0.12f
+            val ribbonH = h * 0.17f
+            val goldBrush = Brush.horizontalGradient(
+                colors = listOf(Color(0xFFD97706), Color(0xFFFCD34D), Color(0xFFD97706)),
+            )
+            drawRect(
+                brush = goldBrush,
+                topLeft = Offset((w - ribbonW) / 2f, 0f),
+                size = ComposeSize(ribbonW, h),
+            )
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFFD97706), Color(0xFFFCD34D), Color(0xFFD97706)),
+                ),
+                topLeft = Offset(0f, (h - ribbonH) / 2f),
+                size = ComposeSize(w, ribbonH),
+            )
+
+            // Gold bow loops at the top-center
+            val cx = w / 2f
+            val cy = h * 0.24f
+            val loopW = w * 0.14f
+            val loopH = h * 0.18f
+            drawOval(
+                color = Color(0xFFFCD34D),
+                topLeft = Offset(cx - loopW * 1.1f, cy - loopH / 2f),
+                size = ComposeSize(loopW, loopH),
+                style = Stroke(width = w * 0.028f),
+            )
+            drawOval(
+                color = Color(0xFFFCD34D),
+                topLeft = Offset(cx + loopW * 0.1f, cy - loopH / 2f),
+                size = ComposeSize(loopW, loopH),
+                style = Stroke(width = w * 0.028f),
+            )
+            drawCircle(
+                color = Color(0xFFF59E0B),
+                radius = w * 0.036f,
+                center = Offset(cx, cy),
+            )
+        }
+        // Soft scrim so white countdown text and pills stay crisp
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.34f)),
+        )
+    }
 }
 
 @Composable
@@ -1387,8 +1516,13 @@ private fun KurosawSeasonsSelectorRow(
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
+                    val seasonChipLabel = if (season.partLabel != null) {
+                        "Season ${season.seasonNumber} · ${season.partLabel}"
+                    } else {
+                        "Season ${season.seasonNumber}"
+                    }
                     Text(
-                        text = "Season ${season.seasonNumber}",
+                        text = seasonChipLabel,
                         color = if (selected) HomeBackground else Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1411,6 +1545,66 @@ private fun KurosawSeasonsSelectorRow(
                         fontSize = 11.sp,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KurosawEpisodeSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+) {
+    Surface(
+        shape = DetailButtonShape,
+        color = KurosawSurfaceBg,
+        border = BorderStroke(1.dp, DetailButtonBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.Rounded.Search,
+                contentDescription = null,
+                tint = HomeTextSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = "Search episodes...",
+                        color = HomeTextSecondary,
+                        fontSize = 13.sp,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = Color.White,
+                        fontSize = 13.sp,
+                    ),
+                    cursorBrush = SolidColor(Color.White),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (query.isNotEmpty()) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Close,
+                    contentDescription = "Clear search",
+                    tint = HomeTextSecondary,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable { onQueryChange("") },
+                )
             }
         }
     }
@@ -1445,12 +1639,122 @@ private fun KurosawEpisodeRowCard(
             "${episode.number}. ${episode.title}"
         }
     }
-    val subMeta = remember(anime.year, anime.studio, seasonNumber, episode.number, anime.format) {
+    val subMeta = remember(episode.airDateText, anime.year, anime.studio, seasonNumber, episode.number, anime.format) {
+        val dateLabel = episode.airDateText ?: anime.year?.toString()
         if (anime.format == "MOVIE") {
-            listOfNotNull(anime.studio, anime.year?.toString()).joinToString(" · ")
+            listOfNotNull(anime.studio, dateLabel).joinToString(" · ")
         } else {
-            listOfNotNull("S$seasonNumber · Ep ${episode.number}", anime.year?.toString()).joinToString(" · ")
+            listOfNotNull("S$seasonNumber · Ep ${episode.number}", dateLabel).joinToString(" · ")
         }
+    }
+
+    if (episode.isUnreleased) {
+        val isChristmasSeason = remember {
+            Calendar.getInstance().get(Calendar.MONTH) == Calendar.DECEMBER
+        }
+        val countdownLabel = remember(episode.airingAtEpochSec) {
+            formatCountdownLabel(episode.airingAtEpochSec)
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 7.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(148.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF191C24)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isChristmasSeason) {
+                    ChristmasPresentBoxBackground(modifier = Modifier.fillMaxSize())
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0xFF282B36), Color(0xFF15171E)),
+                                ),
+                            ),
+                    )
+                }
+
+                // Top-left Episode badge
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xBA0C0D11),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = "Episode ${episode.number}",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+
+                // Center countdown text
+                Text(
+                    text = countdownLabel,
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+
+                // Bottom-left Unreleased badge
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xBA0C0D11),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = "Unreleased",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(83.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Episode ${episode.number}",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                episode.airDateText?.let { airText ->
+                    Text(
+                        text = airText,
+                        color = Color(0xFF9EA2AE),
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        return
     }
 
     Row(

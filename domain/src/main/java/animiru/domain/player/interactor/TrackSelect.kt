@@ -12,7 +12,11 @@ class TrackSelect(
     private val subtitlePreferences: SubtitlePreferences,
     private val audioPreferences: AudioPreferences,
 ) {
-    fun <T : VideoTrack> getPreferredTrackIndex(tracks: List<T>, subtitle: Boolean = true): T? {
+    fun <T : VideoTrack> getPreferredTrackIndex(
+        tracks: List<T>,
+        subtitle: Boolean = true,
+        overrideLanguage: String? = null,
+    ): T? {
         val prefLangs = if (subtitle) {
             subtitlePreferences.preferredSubLanguages.get()
         } else {
@@ -31,8 +35,18 @@ class TrackSelect(
             ""
         }.split(",").filter(String::isNotEmpty).map(String::trim)
 
-        val locales = prefLangs.map(::Locale).ifEmpty {
-            listOf(LocaleListCompat.getDefault()[0]!!)
+        val effectiveOverride = overrideLanguage?.trim()?.takeIf { it.isNotEmpty() }
+        val baseLocales = prefLangs.map(::Locale).ifEmpty {
+            if (subtitle) {
+                listOf(LocaleListCompat.getDefault()[0]!!)
+            } else {
+                listOf(Locale.JAPANESE)
+            }
+        }
+        val locales = if (effectiveOverride != null) {
+            listOf(Locale.forLanguageTag(effectiveOverride), Locale(effectiveOverride)) + baseLocales
+        } else {
+            baseLocales
         }
 
         val chosenLocale = locales.firstOrNull { locale ->
@@ -44,7 +58,12 @@ class TrackSelect(
                 blacklist.any { track.title.contains(it, true) }
             }
             .filter { (_, track) ->
-                chosenLocale?.let { containsLang(track, it) } ?: true
+                if (effectiveOverride != null && chosenLocale == null) {
+                    track.language.contains(effectiveOverride, true) ||
+                        track.title.contains(effectiveOverride, true)
+                } else {
+                    chosenLocale?.let { containsLang(track, it) } ?: true
+                }
             }
 
         whitelist.forEach { w ->
@@ -54,6 +73,7 @@ class TrackSelect(
         }
 
         return filtered.getOrNull(0)?.value
+            ?: if (!subtitle) tracks.firstOrNull() else null
     }
 
     private fun containsLang(track: VideoTrack, locale: Locale): Boolean {

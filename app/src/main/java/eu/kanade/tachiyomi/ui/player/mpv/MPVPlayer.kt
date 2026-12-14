@@ -118,6 +118,11 @@ class MPVPlayer(
 
         // Limit demuxer cache since the defaults are too high for mobile devices
         val cacheMegs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) 64 else 32
+        setSafeOptionString("cache", "yes")
+        setSafeOptionString("cache-secs", "60")
+        setSafeOptionString("demuxer-readahead-secs", "20")
+        setSafeOptionString("network-timeout", "15")
+        setSafeOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3")
         setSafeOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
         setSafeOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
 
@@ -183,7 +188,7 @@ class MPVPlayer(
     }
 
     private fun setupAudio() {
-        mpv.setOptionString("alang", audioPreferences.preferredAudioLanguages.get())
+        mpv.setOptionString("alang", audioPreferences.preferredAudioLanguages.get().ifBlank { "jpn,ja,Japanese" })
         mpv.setOptionString("audio-delay", (audioPreferences.audioDelay.get() / 1000.0).toString())
         mpv.setOptionString("audio-pitch-correction", audioPreferences.enablePitchCorrection.get().toString())
         mpv.setOptionString("volume-max", (audioPreferences.volumeBoostCap.get() + 100).toString())

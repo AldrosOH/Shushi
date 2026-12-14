@@ -487,7 +487,7 @@ private fun KurosawHomeFeedContent(
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     if (state.topGenreAnimes.isNotEmpty()) {
-                        GenreRankingPosterRow(
+                        KurosawPosterRow(
                             items = state.topGenreAnimes,
                             rowState = topGenreRowState,
                             onClickItem = onOpenDetail,
@@ -1098,6 +1098,7 @@ private fun ContinueWatchingCard(
 private fun GenreRankingPosterRow(
     items: List<HomeAnilistAnime>,
     rowState: LazyListState,
+    showRatingAndEpisodes: Boolean = true,
     onClickItem: (HomeAnilistAnime) -> Unit,
 ) {
     LazyRow(
@@ -1113,6 +1114,7 @@ private fun GenreRankingPosterRow(
             val onCardClick = remember(anime.id, onClickItem) { { onClickItem(anime) } }
             GenreRankingPosterCard(
                 anime = anime,
+                showRatingAndEpisodes = showRatingAndEpisodes,
                 onClick = onCardClick,
             )
         }
@@ -1122,6 +1124,7 @@ private fun GenreRankingPosterRow(
 @Composable
 private fun GenreRankingPosterCard(
     anime: HomeAnilistAnime,
+    showRatingAndEpisodes: Boolean = true,
     onClick: () -> Unit,
 ) {
     val primaryUrl = anime.coverImage ?: anime.bannerImage
@@ -1171,7 +1174,9 @@ private fun GenreRankingPosterCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (primaryGenre.isNotBlank() || anime.episodes != null || formattedScore != null) {
+            val showSubRow = primaryGenre.isNotBlank() ||
+                (showRatingAndEpisodes && (anime.episodes != null || formattedScore != null))
+            if (showSubRow) {
                 Spacer(modifier = Modifier.height(2.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1185,31 +1190,33 @@ private fun GenreRankingPosterCard(
                             maxLines = 1,
                         )
                     }
-                    anime.episodes?.let { eps ->
-                        Text(
-                            text = "${eps}ep",
-                            color = Color(0xFFDDE0EA),
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    formattedScore?.let { score ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
+                    if (showRatingAndEpisodes) {
+                        anime.episodes?.let { eps ->
                             Text(
-                                text = score,
-                                color = Color(0xFFF6C453),
+                                text = "${eps}ep",
+                                color = Color(0xFFDDE0EA),
                                 fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Medium,
                             )
-                            Icon(
-                                imageVector = MaterialSymbols.RoundedFilled.Star,
-                                contentDescription = null,
-                                tint = Color(0xFFF6C453),
-                                modifier = Modifier.size(9.5.dp),
-                            )
+                        }
+                        formattedScore?.let { score ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = score,
+                                    color = Color(0xFFF6C453),
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Icon(
+                                    imageVector = MaterialSymbols.RoundedFilled.Star,
+                                    contentDescription = null,
+                                    tint = Color(0xFFF6C453),
+                                    modifier = Modifier.size(9.5.dp),
+                                )
+                            }
                         }
                     }
                 }

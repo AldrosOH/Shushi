@@ -38,6 +38,10 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
 import tachiyomi.domain.history.interactor.GetHistory
 import tachiyomi.domain.library.model.LibraryAnime
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class DetailTab {
     OVERVIEW,
@@ -52,6 +56,9 @@ data class DetailEpisodeUi(
     val thumbnail: String?,
     val durationText: String?,
     val description: String?,
+    val airDateText: String? = null,
+    val isUnreleased: Boolean = false,
+    val airingAtEpochSec: Long? = null,
 )
 
 @Immutable
@@ -138,6 +145,7 @@ class AnilistDetailViewModel(
     private var seasonLoadJob: Job? = null
     private var streamJob: Job? = null
     private var episodeResolveJob: Job? = null
+    private val requestedEpisodeChunks = ConcurrentHashMap.newKeySet<String>()
 
     private val _events = Channel<HomeEvent>(Channel.UNLIMITED)
     val events: Flow<HomeEvent> = _events.receiveAsFlow()
@@ -245,10 +253,10 @@ class AnilistDetailViewModel(
                     forceRefresh = forceRefresh,
                 )
                 if (!url.isNullOrBlank()) {
-                    imagePrefetcher.prefetchUrls(listOf(url))
                     detailLoadState.update { current ->
                         if (current.titleLogoUrl != url) current.copy(titleLogoUrl = url) else current
                     }
+                    imagePrefetcher.prefetchUrls(listOf(url))
                 }
             }
 
@@ -415,6 +423,69 @@ class AnilistDetailViewModel(
                         )
                     }
                 }
+        }
+    }
+
+    fun onEpisodeVisible(episodeNumber: Int) {
+        val currentState = detailLoadState.value
+        val seasonIndex = currentState.selectedSeasonIndex
+        val seasonAnime = currentState.seasons.getOrNull(seasonIndex)?.anime
+            ?: currentState.rootAnime
+            ?: return
+        val chunkStart = ((episodeNumber - 1).coerceAtLeast(0) / 20) * 20 + 1
+        val chunkEnd = chunkStart + 19
+        val chunkKey = "${seasonAnime.id}_$chunkStart"
+
+        val fallbackThumb = seasonAnime.bannerImage ?: seasonAnime.coverImage
+        val chunkEpisodes = currentState.episodes.filter { it.number in chunkStart..chunkEnd }
+        val needsThumbnails = chunkEpisodes.any {
+            it.thumbnail.isNullOrBlank() ||
+                (fallbackThumb != null && it.thumbnail == fallbackThumb) ||
+                it.title.equals("Episode ${it.number}", ignoreCase = true)
+        }
+        if (!needsThumbnails) return
+        if (!requestedEpisodeChunks.add(chunkKey)) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val chunkMeta = anilistRepository.getSeasonEpisodesMetadataChunk(
+                anime = seasonAnime,
+                startEpisode = chunkStart,
+                count = 20,
+            )
+            if (chunkMeta.isEmpty()) return@launch
+            val metaByNum = chunkMeta.associateBy { it.number }
+            val thumbUrls = chunkMeta.mapNotNull { it.thumbnail?.takeIf { url -> url.isNotBlank() } }
+            if (thumbUrls.isNotEmpty()) {
+                imagePrefetcher.prefetchUrls(thumbUrls)
+            }
+            detailLoadState.update { state ->
+                if (state.selectedSeasonIndex != seasonIndex) return@update state
+                val updated = state.episodes.map { ep ->
+                    val m = metaByNum[ep.number] ?: return@map ep
+                    val mergedTitle = if (ep.title.equals("Episode ${ep.number}", ignoreCase = true) &&
+                        !m.title.isNullOrBlank()
+                    ) {
+                        m.title
+                    } else {
+                        ep.title
+                    }
+                    val mergedThumb = if (ep.thumbnail.isNullOrBlank() ||
+                        (fallbackThumb != null && ep.thumbnail == fallbackThumb)
+                    ) {
+                        m.thumbnail ?: ep.thumbnail
+                    } else {
+                        ep.thumbnail
+                    }
+                    ep.copy(
+                        title = mergedTitle,
+                        thumbnail = mergedThumb,
+                        durationText = ep.durationText ?: m.durationMinutes?.let { "${it}m" },
+                        description = ep.description ?: m.synopsis?.takeIf { it.isNotBlank() },
+                        airDateText = ep.airDateText ?: formatEpisodeAirDate(m.airDate),
+                    )
+                }
+                state.copy(episodes = updated)
+            }
         }
     }
 
@@ -677,30 +748,94 @@ class AnilistDetailViewModel(
             kitsuMeta = kitsuMeta,
             nextAiringEpisode = nextAiringEpisode,
         )
-        if (count <= 0) return emptyList()
+        val nextAiringAt = detail.nextAiringAt
+        val effectiveNextEp = nextAiringEpisode ?: detail.nextAiringEpisode
+        if (count <= 0 && (effectiveNextEp == null || nextAiringAt == null)) return emptyList()
 
         val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
         val fallbackThumb = anime.bannerImage ?: anime.coverImage
 
-        return (1..count).map { num ->
-            val meta = kitsuByNumber[num]
-            val streamEp = streamByNumber[num]
-            val metaTitle = meta?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
-            val streamTitle = streamEp?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
-            val resolvedTitle = streamTitle ?: metaTitle ?: "Episode $num"
-            val resolvedThumb = streamEp?.thumbnail?.takeIf { it.isNotBlank() }
-                ?: meta?.thumbnail?.takeIf { it.isNotBlank() }
-                ?: fallbackThumb
-            val resolvedDescription = meta?.synopsis?.takeIf { it.isNotBlank() }
-                ?: if (streamEp == null && num == 1 && anime.description.isNotBlank()) anime.description else null
+        val released = if (count > 0) {
+            (1..count).map { num ->
+                val meta = kitsuByNumber[num]
+                val streamEp = streamByNumber[num]
+                val metaTitle = meta?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
+                val streamTitle = streamEp?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
+                val resolvedTitle = streamTitle ?: metaTitle ?: "Episode $num"
+                val resolvedThumb = streamEp?.thumbnail?.takeIf { it.isNotBlank() }
+                    ?: meta?.thumbnail?.takeIf { it.isNotBlank() }
+                    ?: fallbackThumb
+                val resolvedDescription = meta?.synopsis?.takeIf { it.isNotBlank() }
+                    ?: if (streamEp == null && num == 1 && anime.description.isNotBlank()) anime.description else null
+                val resolvedAirDate = formatEpisodeAirDate(meta?.airDate)
+                    ?: computeWeeklyEpisodeDate(num, effectiveNextEp, nextAiringAt)
 
-            DetailEpisodeUi(
-                number = num,
-                title = resolvedTitle,
-                thumbnail = resolvedThumb,
-                durationText = meta?.durationMinutes?.let { "${it}m" } ?: fallbackDuration,
-                description = resolvedDescription,
+                DetailEpisodeUi(
+                    number = num,
+                    title = resolvedTitle,
+                    thumbnail = resolvedThumb,
+                    durationText = meta?.durationMinutes?.let { "${it}m" } ?: fallbackDuration,
+                    description = resolvedDescription,
+                    airDateText = resolvedAirDate,
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        val shouldShowUnreleased = effectiveNextEp != null &&
+            nextAiringAt != null &&
+            (anime.status == "RELEASING" || anime.status == "NOT_YET_RELEASED") &&
+            effectiveNextEp > count
+
+        return if (shouldShowUnreleased) {
+            released + DetailEpisodeUi(
+                number = effectiveNextEp!!,
+                title = "Episode $effectiveNextEp",
+                thumbnail = null,
+                durationText = fallbackDuration,
+                description = null,
+                airDateText = formatAiringDateTime(nextAiringAt!!),
+                isUnreleased = true,
+                airingAtEpochSec = nextAiringAt,
             )
+        } else {
+            released
+        }
+    }
+
+    private fun formatEpisodeAirDate(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val datePart = raw.trim().substringBefore("T").take(10)
+        return try {
+            val parser = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val parsed = parser.parse(datePart) ?: return null
+            SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(parsed)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun computeWeeklyEpisodeDate(
+        episodeNumber: Int,
+        nextAiringEpisode: Int?,
+        nextAiringAt: Long?,
+    ): String? {
+        if (nextAiringEpisode == null || nextAiringAt == null || episodeNumber >= nextAiringEpisode) return null
+        val weeksAgo = (nextAiringEpisode - episodeNumber).toLong()
+        val epochSec = nextAiringAt - weeksAgo * 7L * 86_400L
+        return try {
+            SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(epochSec * 1000L))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatAiringDateTime(epochSec: Long): String {
+        return try {
+            SimpleDateFormat("EEE, MMM d, h:mm a", Locale.getDefault()).format(Date(epochSec * 1000L))
+        } catch (_: Exception) {
+            ""
         }
     }
 

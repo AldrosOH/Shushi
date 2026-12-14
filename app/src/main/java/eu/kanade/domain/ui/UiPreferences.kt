@@ -48,6 +48,16 @@ class UiPreferences(
 
     val likedAnimeJson: Preference<String> = preferenceStore.getString("pref_liked_anime_json", "[]")
 
+    val navBarTransparencyEnabled: Preference<Boolean> = preferenceStore.getBoolean(
+        "pref_nav_bar_transparency_enabled",
+        true,
+    )
+
+    val navBarTransparencyOpacity: Preference<Int> = preferenceStore.getInt(
+        "pref_nav_bar_transparency_opacity",
+        32,
+    )
+
     companion object {
         fun dateFormat(format: String, locale: Locale): DateTimeFormatter = when (format) {
             "" -> DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)

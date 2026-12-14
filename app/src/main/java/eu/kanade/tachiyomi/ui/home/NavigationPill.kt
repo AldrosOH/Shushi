@@ -59,6 +59,10 @@ import androidx.compose.ui.util.fastForEachIndexed
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.ui.library.LibraryTab
 import eu.kanade.tachiyomi.ui.more.MoreTab
@@ -67,6 +71,7 @@ import kotlinx.coroutines.launch
 import mihon.app.di.appGraph
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.pluralStringResource
+import tachiyomi.presentation.core.util.collectAsState
 
 private fun getOffsetX(numOfTabs: Int): Float = (0.5f * numOfTabs) - 0.5f
 
@@ -75,9 +80,15 @@ fun NavigationPill(
     tabs: List<Tab>,
     labelFade: Int,
     modifier: Modifier = Modifier,
+    hazeState: HazeState? = null,
 ) {
     val tabNavigator = LocalTabNavigator.current
     val configuration = LocalConfiguration.current
+    val context = LocalContext.current
+    val uiPreferences = remember { context.appGraph.uiPreferences }
+    val transparencyEnabled by uiPreferences.navBarTransparencyEnabled.collectAsState()
+    val opacityPercent by uiPreferences.navBarTransparencyOpacity.collectAsState()
+    val tintAlpha = (opacityPercent / 100f).coerceIn(0.10f, 0.95f)
 
     val pillItemWidth = (configuration.screenWidthDp / tabs.size).dp
     val pillItemHeight = 32.dp
@@ -134,16 +145,42 @@ fun NavigationPill(
                         },
                     )
                 },
-            color = NavBarSurfaceColor,
+            color = Color.Transparent,
             tonalElevation = 0.dp,
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
+                // Real frosted-glass backdrop blur of scrolling content behind the bottom nav bar
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .then(
+                            if (transparencyEnabled && hazeState != null) {
+                                Modifier.hazeEffect(
+                                    state = hazeState,
+                                    style = HazeStyle(
+                                        backgroundColor = Color.Transparent,
+                                        tint = HazeTint(Color(0xFF07090E).copy(alpha = tintAlpha)),
+                                        blurRadius = 28.dp,
+                                    ),
+                                )
+                            } else {
+                                Modifier.background(
+                                    if (transparencyEnabled) {
+                                        Color(0xFF07090E).copy(alpha = tintAlpha)
+                                    } else {
+                                        Color(0xFF07090E)
+                                    },
+                                )
+                            },
+                        ),
+                )
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(0.5.dp)
                         .align(Alignment.TopCenter)
-                        .background(Color.White.copy(alpha = 0.08f)),
+                        .background(Color.White.copy(alpha = 0.16f)),
                 )
 
                 Box(

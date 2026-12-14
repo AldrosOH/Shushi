@@ -39,6 +39,8 @@ internal fun mergeEpisodeMetadata(vararg sources: List<KitsuEpisodeMeta>): List<
                         ?: incoming.durationMinutes?.takeIf { it > 0 },
                     synopsis = existing.synopsis?.takeIf { it.isNotBlank() }
                         ?: incoming.synopsis?.takeIf { it.isNotBlank() },
+                    airDate = existing.airDate?.takeIf { it.isNotBlank() }
+                        ?: incoming.airDate?.takeIf { it.isNotBlank() },
                 )
             }
         }

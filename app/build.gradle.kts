@@ -29,8 +29,8 @@ android {
     defaultConfig {
         applicationId = "com.shushi.app"
 
-        versionCode = 160
-        versionName = "1.6.0"
+        versionCode = 170
+        versionName = "1.7.0"
 
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
         // AM -->
@@ -213,6 +213,7 @@ dependencies {
     // AM -->
     implementation(projects.i18nAnimiru)
     implementation(projects.cast)
+    implementation("dev.chrisbanes.haze:haze:1.6.10")
     // <-- AM
     implementation(projects.icons.customMaterialSymbols)
     implementation(projects.icons.materialSymbols)

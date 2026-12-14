@@ -249,6 +249,7 @@ data class KitsuEpisodeMeta(
     val thumbnail: String?,
     val durationMinutes: Int?,
     val synopsis: String?,
+    val airDate: String? = null,
 )
 
 @Immutable
@@ -264,6 +265,7 @@ data class AnilistSeasonEntry(
     val episodeCount: Int,
     val totalEpisodes: Int? = anime.episodes,
     val nextAiringEpisode: Int? = null,
+    val partLabel: String? = null,
 )
 
 @Immutable
@@ -278,6 +280,7 @@ data class TaizenHeroAssets(
     val logoUrl: String? = null,
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
+    val hasEnglishLogo: Boolean = false,
 )
 
 @Immutable
@@ -293,6 +296,7 @@ data class AnilistMediaDetail(
     val synonyms: List<String>,
     val trailer: AnilistTrailer? = null,
     val nextAiringEpisode: Int?,
+    val nextAiringAt: Long? = null,
     val streamingEpisodes: List<AnilistStreamingEpisode>,
     val relations: List<AnilistRelationEntry>,
     val recommendations: List<HomeAnilistAnime>,
@@ -323,6 +327,7 @@ class AnilistDiscoveryRepository(
     private var feedCache: HomeAnilistFeed? = null
     private val detailCache = mutableMapOf<Int, AnilistMediaDetail>()
     private val kitsuEpisodesCache = ConcurrentHashMap<Int, List<KitsuEpisodeMeta>>()
+    private val kitsuAnimeIdCache = ConcurrentHashMap<Int, String>()
     private val aniZipMappingCache = ConcurrentHashMap<Int, OptionalJsonObject>()
     private val seasonChainNodeCache =
         ConcurrentHashMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>()
@@ -529,7 +534,9 @@ class AnilistDiscoveryRepository(
     }
 
     fun peekCachedTitleLogo(anilistId: Int): String? {
-        return tvdbLogoCache[anilistId] ?: taizenHeroAssetsCache[anilistId]?.logoUrl
+        return tvdbLogoCache[anilistId]
+            ?: taizenHeroAssetsCache[anilistId]?.takeIf { it.hasEnglishLogo }?.logoUrl
+            ?: taizenHeroAssetsCache[anilistId]?.logoUrl
     }
 
     fun peekCachedHeroArtUrl(anilistId: Int): String? {
@@ -537,8 +544,10 @@ class AnilistDiscoveryRepository(
     }
 
     /**
-     * Fetches English anime clearlogo primarily from TVDB (via AniZip TVDB mapping + TVDB public series artwork),
-     * falling back to Taizen GraphQL only when TVDB doesn't provide a valid clearlogo.
+     * Fetches English anime clearlogo:
+     * 1) Explicit `lang == "en"` logo from Taizen artwork (HDTVLOGO/HDMOVIELOGO/CLEARLOGO/MOVIELOGO),
+     * 2) TVDB (via AniZip TVDB mapping + TVDB public series artwork),
+     * 3) Taizen fallback logo if no explicit English logo was found.
      */
     suspend fun getAnimeTitleLogo(
         anilistId: Int,
@@ -546,19 +555,31 @@ class AnilistDiscoveryRepository(
         forceRefresh: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
-            peekCachedTitleLogo(anilistId)?.let { return@withContext it }
+            tvdbLogoCache[anilistId]?.let { return@withContext it }
+            taizenHeroAssetsCache[anilistId]?.takeIf { it.hasEnglishLogo }?.logoUrl?.let {
+                return@withContext it
+            }
             if (anilistId in logoMissIds) return@withContext null
         }
 
-        val tvdbLogo = fetchTvdbEnglishLogo(
-            anilistId = anilistId,
-            idMal = idMal,
-            forceRefresh = forceRefresh,
-        )
-        val resolvedLogo = tvdbLogo ?: fetchTaizenFallbackLogo(
+        val (taizenAssets, imdbId) = fetchTaizenFallbackAssets(
             anilistId = anilistId,
             idMal = idMal,
         )
+        val englishTaizenLogo = taizenAssets?.takeIf { it.hasEnglishLogo }?.logoUrl
+        val metahubLogo = if (englishTaizenLogo == null && imdbId != null) {
+            "https://images.metahub.space/logo/medium/$imdbId/img".takeIf { isImageUrlReachable(it) }
+        } else {
+            null
+        }
+        val resolvedLogo = englishTaizenLogo
+            ?: metahubLogo
+            ?: fetchTvdbEnglishLogo(
+                anilistId = anilistId,
+                idMal = idMal,
+                forceRefresh = forceRefresh,
+            )
+            ?: taizenAssets?.logoUrl
 
         if (resolvedLogo != null) {
             tvdbLogoCache[anilistId] = resolvedLogo
@@ -644,12 +665,12 @@ class AnilistDiscoveryRepository(
         return clearArtRegex.find(html)?.value
     }
 
-    private suspend fun fetchTaizenFallbackLogo(
+    private suspend fun fetchTaizenFallbackAssets(
         anilistId: Int,
         idMal: Int?,
-    ): String? {
+    ): Pair<TaizenHeroAssets?, String?> {
         return try {
-            val selection = "{ logo artwork { url type lang likes } }"
+            val selection = "{ logo externalIds { imdb } artwork { url type lang likes } }"
             val query = if (idMal != null) {
                 "query { byId: anime(id: $anilistId) $selection byMal: anime(idMal: $idMal) $selection }"
             } else {
@@ -666,12 +687,16 @@ class AnilistDiscoveryRepository(
                 ?.jsonObject
             val byIdObj = dataObj?.get("byId")?.takeIf { it !is JsonNull }?.jsonObject
             val byMalObj = dataObj?.get("byMal")?.takeIf { it !is JsonNull }?.jsonObject
-            byIdObj?.let(::parseTaizenHeroAssets)?.logoUrl
-                ?: byMalObj?.let(::parseTaizenHeroAssets)?.logoUrl
+            val assets = byIdObj?.let(::parseTaizenHeroAssets)?.takeIf { it.hasEnglishLogo }
+                ?: byMalObj?.let(::parseTaizenHeroAssets)?.takeIf { it.hasEnglishLogo }
+                ?: byIdObj?.let(::parseTaizenHeroAssets)?.takeIf { it.logoUrl != null }
+                ?: byMalObj?.let(::parseTaizenHeroAssets)
+            val imdb = extractImdbId(byIdObj) ?: extractImdbId(byMalObj)
+            assets to imdb
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            null
+            null to null
         }
     }
 
@@ -685,15 +710,117 @@ class AnilistDiscoveryRepository(
             return@withContext anilistIds.mapNotNull(::peekCachedTitleLogo).distinct()
         }
 
-        val discovered = coroutineScope {
-            pending.chunked(6).flatMap { chunk ->
-                chunk.map { id ->
-                    async { getAnimeTitleLogo(anilistId = id) }
-                }.awaitAll()
+        val discovered = mutableListOf<String>()
+        val missingAfterTaizen = mutableListOf<Int>()
+
+        // Batch-query Taizen in a single GraphQL request per chunk (instant English logos without AniZip timeouts)
+        pending.chunked(25).forEach { chunk ->
+            val resolvedMap = fetchTaizenBatchLogos(chunk)
+            val metahubFallbackIds = mutableListOf<Pair<Int, String>>()
+            chunk.forEach { id ->
+                val pair = resolvedMap[id]
+                val assets = pair?.first
+                val imdb = pair?.second
+                val logo = assets?.logoUrl
+                if (assets != null && assets.hasEnglishLogo && logo != null) {
+                    tvdbLogoCache[id] = logo
+                    taizenHeroAssetsCache.putIfAbsent(id, assets)
+                    logoMissIds.remove(id)
+                    discovered += logo
+                } else if (imdb != null) {
+                    metahubFallbackIds += id to imdb
+                } else if (logo != null) {
+                    taizenHeroAssetsCache.putIfAbsent(id, assets)
+                    logoMissIds.remove(id)
+                    discovered += logo
+                } else {
+                    missingAfterTaizen += id
+                }
             }
-        }.filterNotNull()
+            if (metahubFallbackIds.isNotEmpty()) {
+                coroutineScope {
+                    metahubFallbackIds.map { (id, imdb) ->
+                        async {
+                            val candidate = "https://images.metahub.space/logo/medium/$imdb/img"
+                            if (isImageUrlReachable(candidate)) {
+                                tvdbLogoCache[id] = candidate
+                                logoMissIds.remove(id)
+                                discovered += candidate
+                            } else {
+                                val fallbackLogo = resolvedMap[id]?.first?.logoUrl
+                                if (fallbackLogo != null) {
+                                    discovered += fallbackLogo
+                                } else {
+                                    missingAfterTaizen += id
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }
+
+        // Only hit AniZip/TVDB for titles where Taizen had no logo at all
+        if (missingAfterTaizen.isNotEmpty()) {
+            coroutineScope {
+                missingAfterTaizen.take(12).chunked(4).flatMap { chunk ->
+                    chunk.map { id ->
+                        async {
+                            fetchTvdbEnglishLogo(
+                                anilistId = id,
+                                idMal = null,
+                                forceRefresh = false,
+                            )?.also { tvdbUrl ->
+                                tvdbLogoCache[id] = tvdbUrl
+                                logoMissIds.remove(id)
+                                discovered += tvdbUrl
+                            } ?: run {
+                                logoMissIds.add(id)
+                                null
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }
 
         (discovered + anilistIds.mapNotNull(::peekCachedTitleLogo)).distinct()
+    }
+
+    private suspend fun fetchTaizenBatchLogos(
+        anilistIds: List<Int>,
+    ): Map<Int, Pair<TaizenHeroAssets, String?>> {
+        if (anilistIds.isEmpty()) return emptyMap()
+        return try {
+            val selection = "{ logo externalIds { imdb } artwork { url type lang likes } }"
+            val query = buildString {
+                append("query {")
+                anilistIds.forEachIndexed { idx, id ->
+                    append(" a$idx: anime(id: $id) $selection")
+                }
+                append(" }")
+            }
+            val payload = buildJsonObject { put("query", query) }.toString()
+            val request = POST(
+                url = "https://taizen.moe/api/graphql",
+                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonObject
+                ?: return emptyMap()
+            buildMap {
+                anilistIds.forEachIndexed { idx, id ->
+                    val obj = dataObj["a$idx"]?.takeIf { it !is JsonNull }?.jsonObject ?: return@forEachIndexed
+                    put(id, parseTaizenHeroAssets(obj) to extractImdbId(obj))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyMap()
+        }
     }
 
     suspend fun getBatchHeroMediaAssets(
@@ -756,7 +883,14 @@ class AnilistDiscoveryRepository(
                 async {
                     val primary = byIdObj?.let(::parseTaizenHeroAssets)
                     val secondary = byMalObj?.let(::parseTaizenHeroAssets)
-                    val baseLogo = primary?.logoUrl ?: secondary?.logoUrl
+                    val chosenLogoAsset = when {
+                        primary?.hasEnglishLogo == true -> primary
+                        secondary?.hasEnglishLogo == true -> secondary
+                        primary?.logoUrl != null -> primary
+                        else -> secondary
+                    }
+                    val baseLogo = chosenLogoAsset?.logoUrl
+                    val hasEnglishLogo = chosenLogoAsset?.hasEnglishLogo == true
                     var posterUrl = primary?.posterUrl ?: secondary?.posterUrl
                     if (posterUrl == null) {
                         val imdb = extractImdbId(byIdObj) ?: extractImdbId(byMalObj)
@@ -768,10 +902,12 @@ class AnilistDiscoveryRepository(
                         }
                     }
                     val backdropUrl = primary?.backdropUrl ?: secondary?.backdropUrl
+                    val cachedTvdb = tvdbLogoCache[id]
                     val assets = TaizenHeroAssets(
-                        logoUrl = tvdbLogoCache[id] ?: baseLogo,
+                        logoUrl = cachedTvdb ?: baseLogo,
                         posterUrl = posterUrl,
                         backdropUrl = backdropUrl,
+                        hasEnglishLogo = cachedTvdb != null || hasEnglishLogo,
                     )
                     id to assets
                 }
@@ -854,14 +990,40 @@ class AnilistDiscoveryRepository(
             .maxByOrNull { it.third.second }
             ?.first
 
+        val logoArtwork = artworks
+            .filter {
+                it.second in setOf("HDTVLOGO", "HDMOVIELOGO", "CLEARLOGO", "MOVIELOGO")
+            }
+            .sortedWith(
+                compareBy<Triple<String, String, Pair<String?, Int>>> {
+                    when {
+                        it.third.first.equals("en", ignoreCase = true) -> 0
+                        it.third.first == null || it.third.first == "00" -> 1
+                        else -> 2
+                    }
+                }
+                    .thenBy {
+                        when (it.second) {
+                            "HDTVLOGO", "HDMOVIELOGO" -> 0
+                            else -> 1
+                        }
+                    }
+                    .thenByDescending { it.third.second },
+            )
+            .firstOrNull()
+
+        val hasEnglishLogo = logoArtwork?.third?.first.equals("en", ignoreCase = true)
+        val resolvedLogo = logoArtwork?.first ?: logo
+
         // Strictly use high-res portrait posters (1000x1426 Fanart poster) instead of landscape banners
         val posterUrl = verticalPoster
         val backdropUrl = show4kBg ?: art ?: showBg
 
         return TaizenHeroAssets(
-            logoUrl = logo,
+            logoUrl = resolvedLogo,
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
+            hasEnglishLogo = hasEnglishLogo,
         )
     }
 
@@ -1133,6 +1295,7 @@ class AnilistDiscoveryRepository(
                     synonyms = media.synonyms.orEmpty().filterNotNull().filter { it.isNotBlank() },
                     trailer = parsedTrailer,
                     nextAiringEpisode = media.nextAiringEpisode?.episode ?: baseAnime.nextAiringEpisode,
+                    nextAiringAt = media.nextAiringEpisode?.airingAt?.toLong(),
                     streamingEpisodes = parsedStreaming,
                     relations = parsedRelations,
                     recommendations = parsedRecs,
@@ -1176,12 +1339,15 @@ class AnilistDiscoveryRepository(
         val isReleasing = anime.status == "RELEASING"
 
         if (needsMoreEpisodeMetadata(merged, effectiveKnownCount, isReleasing)) {
-            val kitsuEpisodes = fetchAllKitsuEpisodesMetadata(
+            val startOffset = contiguousCoveredPrefix(merged).coerceAtLeast(0)
+            val initialChunk = getSeasonEpisodesMetadataChunk(
                 anime = anime,
-                existingMerged = merged,
-                knownEpisodeCount = effectiveKnownCount,
+                startEpisode = startOffset + 1,
+                count = KITSU_PAGE_LIMIT * 2,
             )
-            merged = mergeEpisodeMetadata(aniZipEpisodes, kitsuEpisodes, taizenEpisodes)
+            if (initialChunk.isNotEmpty()) {
+                merged = mergeEpisodeMetadata(aniZipEpisodes, initialChunk, taizenEpisodes)
+            }
         }
 
         if (merged.isNotEmpty()) {
@@ -1190,44 +1356,42 @@ class AnilistDiscoveryRepository(
         merged
     }
 
-    private suspend fun fetchAllKitsuEpisodesMetadata(
+    /**
+     * Loads a focused chunk of Kitsu episode metadata (e.g. 20 episodes) around [startEpisode]
+     * so long series load thumbnails/titles lazily as the user scrolls.
+     */
+    suspend fun getSeasonEpisodesMetadataChunk(
         anime: HomeAnilistAnime,
-        existingMerged: List<KitsuEpisodeMeta>,
-        knownEpisodeCount: Int?,
-    ): List<KitsuEpisodeMeta> {
-        val kitsuAnimeId = resolveKitsuAnimeId(anime) ?: return emptyList()
-        val collected = mutableListOf<KitsuEpisodeMeta>()
-        val startOffset = contiguousCoveredPrefix(existingMerged).coerceAtLeast(0)
+        startEpisode: Int,
+        count: Int = KITSU_PAGE_LIMIT,
+    ): List<KitsuEpisodeMeta> = withContext(Dispatchers.IO) {
+        val kitsuAnimeId = kitsuAnimeIdCache[anime.id]
+            ?: resolveKitsuAnimeId(anime)?.also { kitsuAnimeIdCache[anime.id] = it }
+            ?: return@withContext emptyList()
 
-        try {
-            val (firstPage, totalCount) = fetchKitsuEpisodePageWithCount(kitsuAnimeId, offset = startOffset)
-            collected.addAll(firstPage)
+        val safeStart = (startEpisode - 1).coerceAtLeast(0)
+        val firstPageOffset = (safeStart / KITSU_PAGE_LIMIT) * KITSU_PAGE_LIMIT
+        val endOffset = safeStart + count.coerceAtLeast(KITSU_PAGE_LIMIT)
+        val offsets = (firstPageOffset until endOffset step KITSU_PAGE_LIMIT).toList()
 
-            if (firstPage.size >= KITSU_PAGE_LIMIT) {
-                val maxEpisodeCap = listOfNotNull(
-                    totalCount,
-                    knownEpisodeCount,
-                    MAX_KITSU_EPISODES,
-                ).min()
-                val remainingOffsets = ((startOffset + KITSU_PAGE_LIMIT) until maxEpisodeCap step KITSU_PAGE_LIMIT)
-                    .toList()
-                for (offsetChunk in remainingOffsets.chunked(5)) {
-                    val pages = coroutineScope {
-                        offsetChunk.map { offset ->
-                            async { fetchKitsuEpisodePageWithCount(kitsuAnimeId, offset).first }
-                        }.awaitAll()
-                    }
-                    pages.forEach { collected.addAll(it) }
-                    if (pages.any { it.size < KITSU_PAGE_LIMIT }) break
-                }
+        val collected = try {
+            coroutineScope {
+                offsets.map { offset ->
+                    async { fetchKitsuEpisodePageWithCount(kitsuAnimeId, offset).first }
+                }.awaitAll().flatten()
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // Fall back to already collected items or empty list
+            emptyList()
         }
 
-        return collected
+        if (collected.isNotEmpty()) {
+            val existing = kitsuEpisodesCache[anime.id].orEmpty()
+            val merged = mergeEpisodeMetadata(existing, collected)
+            kitsuEpisodesCache[anime.id] = merged
+        }
+        collected
     }
 
     private suspend fun fetchAniZipEpisodesMetadata(
@@ -1284,6 +1448,7 @@ class AnilistDiscoveryRepository(
                     thumbnail = image,
                     durationMinutes = runtime,
                     synopsis = overview,
+                    airDate = airDate,
                 )
             }.sortedBy { it.number }
         } catch (_: Exception) {
@@ -1373,6 +1538,9 @@ class AnilistDiscoveryRepository(
                         ?: t["large"]?.jsonPrimitive?.content
                         ?: t["medium"]?.jsonPrimitive?.content
                 }?.takeIf { it.isNotBlank() }
+                val airDate = attrs["airdate"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
 
                 KitsuEpisodeMeta(
                     number = num,
@@ -1380,6 +1548,7 @@ class AnilistDiscoveryRepository(
                     thumbnail = thumb,
                     durationMinutes = length,
                     synopsis = synopsis,
+                    airDate = airDate,
                 )
             }
             items to totalCount
@@ -1538,20 +1707,111 @@ class AnilistDiscoveryRepository(
             ),
         )
 
-        sorted.mapIndexed { idx, (anime, nextEp) ->
-            val fallbackStreamCount = if (idx == 0 && anime.id == rootAnime.id) {
-                detail.streamingEpisodes.size
+        assignGroupedSeasonNumbers(
+            sorted = sorted,
+            rootAnimeId = rootAnime.id,
+            fallbackStreamCount = detail.streamingEpisodes.size,
+        )
+    }
+
+    private fun assignGroupedSeasonNumbers(
+        sorted: List<Pair<HomeAnilistAnime, Int?>>,
+        rootAnimeId: Int,
+        fallbackStreamCount: Int,
+    ): List<AnilistSeasonEntry> {
+        val result = mutableListOf<AnilistSeasonEntry>()
+        var currentSeasonNum = 0
+
+        sorted.forEachIndexed { idx, (anime, nextEp) ->
+            val prevAnime = sorted.getOrNull(idx - 1)?.first
+            val subPartLabel = if (idx == 0) {
+                null
             } else {
-                0
+                detectSeasonSubPartLabel(anime, prevAnime, currentSeasonNum)
             }
-            AnilistSeasonEntry(
-                seasonNumber = idx + 1,
+
+            if (subPartLabel != null && result.isNotEmpty()) {
+                val prevEntry = result.last()
+                if (prevEntry.partLabel == null) {
+                    result[result.lastIndex] = prevEntry.copy(partLabel = "Part 1")
+                }
+            } else {
+                currentSeasonNum += 1
+            }
+
+            val fallbackCount = if (idx == 0 && anime.id == rootAnimeId) fallbackStreamCount else 0
+            result += AnilistSeasonEntry(
+                seasonNumber = currentSeasonNum.coerceAtLeast(1),
                 anime = anime,
-                episodeCount = resolveEpisodeCount(anime, nextEp, fallbackStreamCount),
+                episodeCount = resolveEpisodeCount(anime, nextEp, fallbackCount),
                 totalEpisodes = anime.episodes,
                 nextAiringEpisode = nextEp,
+                partLabel = subPartLabel,
             )
         }
+        return result
+    }
+
+    private fun detectSeasonSubPartLabel(
+        anime: HomeAnilistAnime,
+        previousAnime: HomeAnilistAnime?,
+        currentSeasonNum: Int,
+    ): String? {
+        val titles = listOfNotNull(anime.englishTitle, anime.romajiTitle, anime.title)
+        val partRegex = Regex("""\bPart\s+([2-9]|II|III|IV)\b""", RegexOption.IGNORE_CASE)
+        for (t in titles) {
+            partRegex.find(t)?.let { match ->
+                val raw = match.groupValues[1].uppercase()
+                val normalized = when (raw) {
+                    "II" -> "2"
+                    "III" -> "3"
+                    "IV" -> "4"
+                    else -> raw
+                }
+                return "Part $normalized"
+            }
+        }
+
+        val courRegex = Regex("""\b(?:Cour\s*([2-9])|([2-9])(?:nd|rd|th)\s+Cour)\b""", RegexOption.IGNORE_CASE)
+        for (t in titles) {
+            courRegex.find(t)?.let { match ->
+                val num = match.groupValues[1].ifBlank { match.groupValues[2] }
+                return "Cour $num"
+            }
+        }
+
+        val prevTitles = listOfNotNull(
+            previousAnime?.englishTitle,
+            previousAnime?.romajiTitle,
+            previousAnime?.title,
+        )
+        val hasFinalChapters = titles.any {
+            it.contains("Final Chapters", ignoreCase = true) ||
+                it.contains("Kanketsu-hen", ignoreCase = true)
+        }
+        val prevIsFinal = prevTitles.any { it.contains("Final", ignoreCase = true) }
+        if (hasFinalChapters && prevIsFinal) {
+            val specialNum = titles.firstNotNullOfOrNull { t ->
+                Regex("""\bSpecial\s+(\d+)\b""", RegexOption.IGNORE_CASE).find(t)?.groupValues?.getOrNull(1)
+            }
+            return if (specialNum != null) "Final Sp. $specialNum" else "Final"
+        }
+
+        val explicitSeasonRegex =
+            Regex("""\b(?:Season\s+(\d+)|(\d+)(?:nd|rd|th)\s+Season)\b""", RegexOption.IGNORE_CASE)
+        val explicitSeason = titles.firstNotNullOfOrNull { t ->
+            explicitSeasonRegex.find(t)?.let { m ->
+                (m.groupValues[1].ifBlank { m.groupValues[2] }).toIntOrNull()
+            }
+        }
+        if (explicitSeason != null && explicitSeason == currentSeasonNum && currentSeasonNum > 0) {
+            val sameSeasonCount = titles.size
+            if (sameSeasonCount > 0) {
+                return "Part 2"
+            }
+        }
+
+        return null
     }
 
     private fun isValidSeriesSeason(candidate: HomeAnilistAnime, root: HomeAnilistAnime): Boolean {
