@@ -258,6 +258,34 @@
     <string name="detail_auto_stream_failed">Automatic stream failed. Choose an extension below:</string>
     <string name="detail_no_relations">No related entries found.</string>
 
+    <!-- Profile Tab -->
+    <string name="label_profile">Profile</string>
+    <string name="profile_tab_watchlist">Watchlist</string>
+    <string name="profile_tab_history">History</string>
+    <string name="profile_tab_liked">Liked</string>
+    <string name="profile_tab_watch_time">Watch time</string>
+    <string name="profile_watchlist_empty_title">Nothing here yet</string>
+    <string name="profile_watchlist_empty_subtitle">Add anime to your watchlist — they\u2019ll show up here with your progress.</string>
+    <string name="profile_browse_anime">Browse anime</string>
+    <string name="profile_search_history">Search watch history</string>
+    <string name="profile_clear_history">Clear history</string>
+    <string name="profile_history_empty">No watch history yet.</string>
+    <string name="profile_liked_empty_title">No liked anime yet</string>
+    <string name="profile_liked_empty_subtitle">Tap the heart on any anime page to keep your favorites here.</string>
+    <string name="profile_watchtime_last_30">Last 30 days</string>
+    <string name="profile_watchtime_last_90">Last 90 days</string>
+    <string name="profile_watchtime_last_year">Last year</string>
+    <string name="profile_watchtime_most_watched">Most watched</string>
+    <string name="profile_watchtime_share_subtitle">Share of progress saved on this device</string>
+    <string name="profile_watchtime_footer">Calculated from playback progress saved on this device.</string>
+
+    <!-- Installed Source Search & Offline -->
+    <string name="home_search_installed_sources">From installed sources</string>
+    <string name="home_all_installed_sources">All sources</string>
+    <string name="home_searching_installed_sources">Searching installed sources…</string>
+    <string name="no_internet_title">No internet connection</string>
+    <string name="no_internet_subtitle">Check your Wi-Fi or mobile data connection and try again.</string>
+
     <!-- About -->
     <string name="about_developer">Developer</string>
     <string name="about_developer_name" translatable="false">Shushi</string>

@@ -604,7 +604,7 @@ class MainActivity : BaseActivity() {
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ComposeColor.White,
-                                contentColor = ComposeColor(0xFF0C0D11),
+                                contentColor = ComposeColor.Black,
                             ),
                             contentPadding = PaddingValues(vertical = 12.dp),
                             modifier = Modifier.weight(1f),

@@ -142,7 +142,8 @@ class AnilistSourceStreamHelper(
                             targetAnimeId = target.id,
                             rootAnimeId = null,
                         )
-                        if (scoredResult.score <= 0) return@mapNotNull null
+                        if (!scoredResult.isBaseOnlyMatch && scoredResult.score < 45) return@mapNotNull null
+                        if (scoredResult.isBaseOnlyMatch && scoredResult.score <= 0) return@mapNotNull null
                         val pinnedBonus = if ("${source.id}" in pinnedSources) 10 else 0
                         SourceStreamMatch(
                             anime = candidate,
@@ -468,12 +469,14 @@ class AnilistSourceStreamHelper(
             val latestAnime = getAnime.await(match.anime.id) ?: match.anime
             val sortedEpisodes = episodes.sortedWith(getEpisodeSort(latestAnime, sortDescending = false))
             val targetEpisode = if (preferredEpisodeNumber != null) {
-                sortedEpisodes.firstOrNull { it.episodeNumber.toInt() == preferredEpisodeNumber }
+                sortedEpisodes.firstOrNull {
+                    kotlin.math.abs(it.episodeNumber - preferredEpisodeNumber.toDouble()) < 0.01
+                } ?: sortedEpisodes.firstOrNull { it.episodeNumber.toInt() == preferredEpisodeNumber }
                     ?: sortedEpisodes.firstOrNull {
                         cumulativeEpisodeOffset > 0 &&
                             it.episodeNumber.toInt() == cumulativeEpisodeOffset + preferredEpisodeNumber
                     }
-                    ?: if (strictEpisodeMatch && sortedEpisodes.size > 1) {
+                    ?: if (strictEpisodeMatch || sortedEpisodes.size > 1) {
                         return StreamResolutionResult.NoEpisodes
                     } else {
                         sortedEpisodes.firstOrNull { !it.seen } ?: sortedEpisodes.first()
@@ -517,6 +520,43 @@ class AnilistSourceStreamHelper(
     }
 
     fun normalizeTitle(raw: String): String = normalizeAnimeTitle(raw)
+
+    suspend fun searchCatalogInSources(
+        query: String,
+        sourceId: Long? = null,
+    ): List<ExtensionSearchItem> = coroutineScope {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@coroutineScope emptyList()
+
+        val sources = getInstallableSources().let { all ->
+            if (sourceId != null) all.filter { it.id == sourceId } else all
+        }
+        if (sources.isEmpty()) return@coroutineScope emptyList()
+
+        sources.map { source ->
+            async(searchDispatcher) {
+                val pageItems = withTimeoutOrNull(12.seconds) {
+                    try {
+                        val page = source.getSearchAnime(1, trimmed, source.getFilterList())
+                        page.animes
+                            .take(12)
+                            .map { it.toDomainAnime(source.id) }
+                            .distinctBy { it.url }
+                            .let { networkToLocalAnime(it) }
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }.orEmpty()
+                pageItems.map { anime ->
+                    ExtensionSearchItem(
+                        anime = anime,
+                        sourceId = source.id,
+                        sourceName = source.name,
+                    )
+                }
+            }
+        }.awaitAll().flatten()
+    }
 
     private fun buildSeasonSearchQueries(
         target: HomeAnilistAnime,
@@ -687,34 +727,7 @@ class AnilistSourceStreamHelper(
     }
 
     private fun scoreRawTitles(candidateTitle: String, targets: List<String>): Int {
-        val normCandidate = normalizeTitle(candidateTitle)
-        if (normCandidate.isBlank()) return 0
-
-        var best = 0
-        for (target in targets) {
-            val normTarget = normalizeTitle(target)
-            if (normTarget.isBlank()) continue
-
-            val score = when {
-                normCandidate == normTarget -> 100
-                normCandidate.startsWith(normTarget) || normTarget.startsWith(normCandidate) -> 80
-                normCandidate.contains(normTarget) || normTarget.contains(normCandidate) -> 65
-                else -> {
-                    val cTokens = normCandidate.split(" ").filter { it.length > 1 }.toSet()
-                    val tTokens = normTarget.split(" ").filter { it.length > 1 }.toSet()
-                    if (cTokens.isEmpty() || tTokens.isEmpty()) {
-                        0
-                    } else {
-                        val overlap = cTokens.intersect(tTokens).size
-                        val union = cTokens.union(tTokens).size
-                        val ratio = overlap.toFloat() / union.toFloat()
-                        if (ratio >= 0.4f) (ratio * 60).toInt() else 0
-                    }
-                }
-            }
-            if (score > best) best = score
-        }
-        return best
+        return scoreAnimeTitleSimilarity(candidateTitle, targets)
     }
 
     private data class SeasonMatchScore(
@@ -751,4 +764,48 @@ class AnilistSourceStreamHelper(
             val reason: String,
         ) : AutoStreamResult
     }
+}
+
+private val TITLE_MATCH_STOP_WORDS = setOf(
+    "the", "an", "of", "in", "on", "at", "to", "for", "and", "or",
+    "no", "wa", "ga", "wo", "ni", "de",
+    "season", "part", "cour", "tv", "ova", "ona", "sub", "dub",
+)
+
+internal fun scoreAnimeTitleSimilarity(candidateTitle: String, targets: List<String>): Int {
+    val normCandidate = normalizeAnimeTitle(candidateTitle)
+    if (normCandidate.isBlank()) return 0
+
+    var best = 0
+    for (target in targets) {
+        val normTarget = normalizeAnimeTitle(target)
+        if (normTarget.isBlank()) continue
+
+        val minLen = minOf(normCandidate.length, normTarget.length)
+        val maxLen = maxOf(normCandidate.length, normTarget.length).coerceAtLeast(1)
+        val lengthRatio = minLen.toFloat() / maxLen.toFloat()
+
+        val cTokens = normCandidate.split(" ").filter { it.length > 1 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
+        val tTokens = normTarget.split(" ").filter { it.length > 1 && it !in TITLE_MATCH_STOP_WORDS }.toSet()
+        val sharesMeaningfulToken = cTokens.intersect(tTokens).isNotEmpty()
+
+        val score = when {
+            normCandidate == normTarget -> 100
+            (normCandidate.startsWith("$normTarget ") || normTarget.startsWith("$normCandidate ")) &&
+                sharesMeaningfulToken -> 82
+            (normCandidate.startsWith(normTarget) || normTarget.startsWith(normCandidate)) &&
+                lengthRatio >= 0.55f && sharesMeaningfulToken -> 78
+            (normCandidate.contains(normTarget) || normTarget.contains(normCandidate)) &&
+                minLen >= 6 && lengthRatio >= 0.55f && sharesMeaningfulToken -> 65
+            cTokens.isNotEmpty() && tTokens.isNotEmpty() -> {
+                val overlap = cTokens.intersect(tTokens).size
+                val union = cTokens.union(tTokens).size
+                val ratio = overlap.toFloat() / union.toFloat()
+                if (overlap >= 1 && ratio >= 0.6f) (ratio * 60).toInt() else 0
+            }
+            else -> 0
+        }
+        if (score > best) best = score
+    }
+    return best
 }

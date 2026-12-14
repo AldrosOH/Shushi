@@ -45,6 +45,7 @@ import eu.kanade.tachiyomi.ui.explore.ExploreTab
 import eu.kanade.tachiyomi.ui.history.HistoryRoute
 import eu.kanade.tachiyomi.ui.library.LibraryTab
 import eu.kanade.tachiyomi.ui.more.MoreTab
+import eu.kanade.tachiyomi.ui.profile.ProfileTab
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -70,6 +71,7 @@ object HomeScreen : Screen() {
     private val TABS = listOf(
         LibraryTab,
         ExploreTab,
+        ProfileTab,
         MoreTab,
     )
 
@@ -172,6 +174,7 @@ object HomeScreen : Screen() {
                         tabNavigator.current = when (it) {
                             is Tab.Library -> LibraryTab
                             Tab.Explore -> ExploreTab
+                            Tab.Profile -> ProfileTab
                             Tab.History -> {
                                 navigator.popUntilRoot()
                                 navigator.push(HistoryRoute)
@@ -288,6 +291,7 @@ object HomeScreen : Screen() {
     sealed interface Tab {
         data class Library(val animeIdToOpen: Long? = null) : Tab
         data object Explore : Tab
+        data object Profile : Tab
         data object History : Tab
         data class Browse(val toExtensions: Boolean = false) : Tab
         data class More(val toDownloads: Boolean) : Tab

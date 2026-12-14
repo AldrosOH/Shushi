@@ -45,6 +45,7 @@ import mihon.graphql.anilist.type.MediaSeason
 import mihon.graphql.anilist.type.MediaSort
 import mihon.graphql.anilist.type.MediaStatus
 import mihon.graphql.anilist.type.MediaType
+import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -137,10 +138,21 @@ data class HomeAnilistAnime(
     val genres: List<String>,
     val durationMinutes: Int?,
     val episodes: Int?,
+    val nextAiringEpisode: Int? = null,
     val averageScore: Int?,
     val format: String?,
     val status: String?,
 ) {
+    val totalEpisodes: Int?
+        get() = episodes
+
+    fun airedEpisodes(streamingEpisodesCount: Int = 0): Int = getAiredEpisodes(
+        totalEpisodes = episodes,
+        nextEpisode = nextAiringEpisode,
+        status = status,
+        airedFallback = streamingEpisodesCount,
+    )
+
     fun searchTitles(): List<String> {
         return listOfNotNull(englishTitle, romajiTitle, title)
             .map { it.trim() }
@@ -158,6 +170,9 @@ private val NORM_BRACKETS_REGEX = Regex("\\([^)]*\\)|\\[[^]]*]")
 private val NORM_NON_ALNUM_REGEX = Regex("[^a-z0-9\\s]")
 private val NORM_WHITESPACE_REGEX = Regex("\\s+")
 
+private val CANONICAL_SEASON_ONE_REGEX = Regex("\\bseason\\s*1\\b")
+private val CANONICAL_TRAILING_TAG_REGEX = Regex("\\b(?:sub|dub|subbed|dubbed|uncensored|raw|hd|tv)\\b$")
+
 fun normalizeAnimeTitle(raw: String): String {
     return raw
         .lowercase()
@@ -165,6 +180,50 @@ fun normalizeAnimeTitle(raw: String): String {
         .replace(NORM_NON_ALNUM_REGEX, " ")
         .replace(NORM_WHITESPACE_REGEX, " ")
         .trim()
+}
+
+fun getAiredEpisodes(
+    totalEpisodes: Int?,
+    nextEpisode: Int?,
+    status: String? = null,
+    airedFallback: Int = 0,
+): Int {
+    return when {
+        status == "NOT_YET_RELEASED" -> 0
+        nextEpisode != null -> (nextEpisode - 1).coerceAtLeast(0)
+        status == "RELEASING" -> airedFallback.coerceAtLeast(0)
+        else -> totalEpisodes ?: airedFallback.coerceAtLeast(0)
+    }
+}
+
+fun canonicalContinueTitleKey(raw: String): String {
+    val base = normalizeAnimeTitle(raw)
+    if (base.isEmpty()) return ""
+    return base
+        .replace(CANONICAL_SEASON_ONE_REGEX, " ")
+        .replace(CANONICAL_TRAILING_TAG_REGEX, "")
+        .replace(NORM_WHITESPACE_REGEX, " ")
+        .trim()
+        .ifEmpty { base }
+}
+
+fun matchesCanonicalAnilistTitle(candidate: HomeAnilistAnime, targetKey: String): Boolean {
+    if (targetKey.isBlank()) return false
+    return canonicalContinueTitleKey(candidate.title) == targetKey ||
+        candidate.englishTitle?.let { canonicalContinueTitleKey(it) == targetKey } == true ||
+        candidate.romajiTitle?.let { canonicalContinueTitleKey(it) == targetKey } == true ||
+        candidate.nativeTitle?.let { normalizeAnimeTitle(it) == targetKey } == true
+}
+
+internal fun sanitizeTitleForAnilistSearch(raw: String): String {
+    return raw
+        .replace(NORM_BRACKETS_REGEX, " ")
+        .replace(NORM_WHITESPACE_REGEX, " ")
+        .trim()
+        .replace(CANONICAL_TRAILING_TAG_REGEX, "")
+        .replace(NORM_WHITESPACE_REGEX, " ")
+        .trim()
+        .ifBlank { raw.trim() }
 }
 
 @Immutable
@@ -203,6 +262,8 @@ data class AnilistSeasonEntry(
     val seasonNumber: Int,
     val anime: HomeAnilistAnime,
     val episodeCount: Int,
+    val totalEpisodes: Int? = anime.episodes,
+    val nextAiringEpisode: Int? = null,
 )
 
 @Immutable
@@ -262,13 +323,18 @@ class AnilistDiscoveryRepository(
     private var feedCache: HomeAnilistFeed? = null
     private val detailCache = mutableMapOf<Int, AnilistMediaDetail>()
     private val kitsuEpisodesCache = ConcurrentHashMap<Int, List<KitsuEpisodeMeta>>()
+    private val aniZipMappingCache = ConcurrentHashMap<Int, OptionalJsonObject>()
     private val seasonChainNodeCache =
         ConcurrentHashMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>()
-    private val taizenLogoCache = ConcurrentHashMap<Int, String>()
-    private val taizenLogoMissIds = ConcurrentHashMap.newKeySet<Int>()
+    private val tvdbLogoCache = ConcurrentHashMap<Int, String>()
+    private val logoMissIds = ConcurrentHashMap.newKeySet<Int>()
     private val taizenHeroAssetsCache = ConcurrentHashMap<Int, TaizenHeroAssets>()
     private val topSectionCache = ConcurrentHashMap<Pair<Boolean, HomeTopPeriod>, List<HomeAnilistAnime>>()
     private val topGenreCache = ConcurrentHashMap<Pair<HomeTopGenre, HomeGenreSource>, List<HomeAnilistAnime>>()
+    private val canonicalMatchCache = ConcurrentHashMap<String, OptionalAnilistMatch>()
+
+    private data class OptionalAnilistMatch(val anime: HomeAnilistAnime?)
+    private data class OptionalJsonObject(val obj: JsonObject?)
 
     suspend fun getTopRankedSection(
         isMovie: Boolean,
@@ -463,13 +529,17 @@ class AnilistDiscoveryRepository(
     }
 
     fun peekCachedTitleLogo(anilistId: Int): String? {
-        return taizenLogoCache[anilistId] ?: taizenHeroAssetsCache[anilistId]?.logoUrl
+        return tvdbLogoCache[anilistId] ?: taizenHeroAssetsCache[anilistId]?.logoUrl
     }
 
     fun peekCachedHeroArtUrl(anilistId: Int): String? {
         return taizenHeroAssetsCache[anilistId]?.let { it.posterUrl ?: it.backdropUrl }
     }
 
+    /**
+     * Fetches English anime clearlogo primarily from TVDB (via AniZip TVDB mapping + TVDB public series artwork),
+     * falling back to Taizen GraphQL only when TVDB doesn't provide a valid clearlogo.
+     */
     suspend fun getAnimeTitleLogo(
         anilistId: Int,
         idMal: Int? = null,
@@ -477,14 +547,113 @@ class AnilistDiscoveryRepository(
     ): String? = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
             peekCachedTitleLogo(anilistId)?.let { return@withContext it }
-            if (anilistId in taizenLogoMissIds) return@withContext null
+            if (anilistId in logoMissIds) return@withContext null
         }
 
-        val logoUrl = try {
+        val tvdbLogo = fetchTvdbEnglishLogo(
+            anilistId = anilistId,
+            idMal = idMal,
+            forceRefresh = forceRefresh,
+        )
+        val resolvedLogo = tvdbLogo ?: fetchTaizenFallbackLogo(
+            anilistId = anilistId,
+            idMal = idMal,
+        )
+
+        if (resolvedLogo != null) {
+            tvdbLogoCache[anilistId] = resolvedLogo
+            logoMissIds.remove(anilistId)
+        } else {
+            logoMissIds.add(anilistId)
+        }
+        resolvedLogo
+    }
+
+    private suspend fun fetchAniZipMappingJson(
+        anilistId: Int,
+        idMal: Int?,
+        forceRefresh: Boolean = false,
+    ): JsonObject? {
+        if (!forceRefresh) {
+            aniZipMappingCache[anilistId]?.let { return it.obj }
+        }
+        val headers = Headers.headersOf("Accept", "application/json")
+        suspend fun fetchUrl(url: String): JsonObject? {
+            return try {
+                val body = kitsuClient.newCall(GET(url, headers)).awaitSuccess().use { it.body.string() }
+                json.parseToJsonElement(body).takeIf { it !is JsonNull }?.jsonObject
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val root = fetchUrl("https://api.ani.zip/mappings?anilist_id=$anilistId")
+            ?: idMal?.let { fetchUrl("https://api.ani.zip/mappings?mal_id=$it") }
+        aniZipMappingCache[anilistId] = OptionalJsonObject(root)
+        return root
+    }
+
+    private suspend fun fetchTvdbEnglishLogo(
+        anilistId: Int,
+        idMal: Int?,
+        forceRefresh: Boolean,
+    ): String? {
+        val root = fetchAniZipMappingJson(anilistId, idMal, forceRefresh = forceRefresh) ?: return null
+        val images = root["images"]?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+        val clearLogoFromMapping = images.mapNotNull { elem ->
+            val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+            val coverType = obj["coverType"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+            val url = obj["url"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim().orEmpty()
+            if (url.isBlank()) return@mapNotNull null
+            if (!coverType.equals("Clearlogo", ignoreCase = true)) return@mapNotNull null
+            val isTransparentLogo = url.contains("/clearlogo/", ignoreCase = true) ||
+                url.contains("/clearart/", ignoreCase = true) ||
+                (url.endsWith(".png", ignoreCase = true) && !url.contains("/icons/", ignoreCase = true))
+            url.takeIf { isTransparentLogo }
+        }.firstOrNull()
+        if (clearLogoFromMapping != null) return clearLogoFromMapping
+
+        val tvdbId = root["mappings"]?.takeIf { it !is JsonNull }?.jsonObject
+            ?.get("thetvdb_id")?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+            ?: return null
+
+        return try {
+            val html = kitsuClient.newCall(GET("https://thetvdb.com/dereferrer/series/$tvdbId"))
+                .awaitSuccess()
+                .use { it.body.string() }
+            extractTvdbClearLogoFromHtml(html)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractTvdbClearLogoFromHtml(html: String): String? {
+        val clearLogoRegex = Regex(
+            """https://artworks\.thetvdb\.com/banners/[^"'<>\s]*/clearlogo/[^"'<>\s]*\.png""",
+            RegexOption.IGNORE_CASE,
+        )
+        clearLogoRegex.find(html)?.value?.let { return it }
+
+        val clearArtRegex = Regex(
+            """https://artworks\.thetvdb\.com/banners/[^"'<>\s]*/clearart/[^"'<>\s]*\.png""",
+            RegexOption.IGNORE_CASE,
+        )
+        return clearArtRegex.find(html)?.value
+    }
+
+    private suspend fun fetchTaizenFallbackLogo(
+        anilistId: Int,
+        idMal: Int?,
+    ): String? {
+        return try {
+            val selection = "{ logo artwork { url type lang likes } }"
             val query = if (idMal != null) {
-                "query { byId: anime(id: $anilistId) { logo } byMal: anime(idMal: $idMal) { logo } }"
+                "query { byId: anime(id: $anilistId) $selection byMal: anime(idMal: $idMal) $selection }"
             } else {
-                "query { byId: anime(id: $anilistId) { logo } }"
+                "query { byId: anime(id: $anilistId) $selection }"
             }
             val payload = buildJsonObject { put("query", query) }.toString()
             val request = POST(
@@ -495,88 +664,35 @@ class AnilistDiscoveryRepository(
             val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
                 ?.takeIf { it !is JsonNull }
                 ?.jsonObject
-            val byIdLogo = dataObj?.get("byId")
-                ?.takeIf { it !is JsonNull }
-                ?.jsonObject?.get("logo")
-                ?.takeIf { it !is JsonNull }
-                ?.jsonPrimitive?.content
-                ?.takeIf { it.isNotBlank() }
-            val byMalLogo = if (byIdLogo == null) {
-                dataObj?.get("byMal")
-                    ?.takeIf { it !is JsonNull }
-                    ?.jsonObject?.get("logo")
-                    ?.takeIf { it !is JsonNull }
-                    ?.jsonPrimitive?.content
-                    ?.takeIf { it.isNotBlank() }
-            } else {
-                null
-            }
-            byIdLogo ?: byMalLogo
+            val byIdObj = dataObj?.get("byId")?.takeIf { it !is JsonNull }?.jsonObject
+            val byMalObj = dataObj?.get("byMal")?.takeIf { it !is JsonNull }?.jsonObject
+            byIdObj?.let(::parseTaizenHeroAssets)?.logoUrl
+                ?: byMalObj?.let(::parseTaizenHeroAssets)?.logoUrl
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }
-
-        if (logoUrl != null) {
-            taizenLogoCache[anilistId] = logoUrl
-            taizenLogoMissIds.remove(anilistId)
-        } else {
-            taizenLogoMissIds.add(anilistId)
-        }
-        logoUrl
     }
 
     suspend fun prefetchBatchTitleLogos(anilistIds: List<Int>): List<String> = withContext(Dispatchers.IO) {
         val pending = anilistIds
             .distinct()
             .filter { id ->
-                peekCachedTitleLogo(id) == null && id !in taizenLogoMissIds
+                peekCachedTitleLogo(id) == null && id !in logoMissIds
             }
         if (pending.isEmpty()) {
             return@withContext anilistIds.mapNotNull(::peekCachedTitleLogo).distinct()
         }
 
-        val discovered = mutableListOf<String>()
-        pending.chunked(20).forEach { chunk ->
-            try {
-                val query = buildString {
-                    append("query { ")
-                    chunk.forEachIndexed { idx, id ->
-                        append("m").append(idx).append(": anime(id: ").append(id).append(") { logo } ")
-                    }
-                    append("}")
-                }
-                val payload = buildJsonObject { put("query", query) }.toString()
-                val request = POST(
-                    url = "https://taizen.moe/api/graphql",
-                    body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
-                )
-                val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
-                val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
-                    ?.takeIf { it !is JsonNull }
-                    ?.jsonObject
-                chunk.forEachIndexed { idx, id ->
-                    val logo = dataObj?.get("m$idx")
-                        ?.takeIf { it !is JsonNull }
-                        ?.jsonObject?.get("logo")
-                        ?.takeIf { it !is JsonNull }
-                        ?.jsonPrimitive?.content
-                        ?.takeIf { it.isNotBlank() }
-                    if (logo != null) {
-                        taizenLogoCache[id] = logo
-                        taizenLogoMissIds.remove(id)
-                        discovered.add(logo)
-                    } else {
-                        taizenLogoMissIds.add(id)
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Ignore batch failure so UI remains unaffected
+        val discovered = coroutineScope {
+            pending.chunked(6).flatMap { chunk ->
+                chunk.map { id ->
+                    async { getAnimeTitleLogo(anilistId = id) }
+                }.awaitAll()
             }
-        }
+        }.filterNotNull()
+
         (discovered + anilistIds.mapNotNull(::peekCachedTitleLogo)).distinct()
     }
 
@@ -653,7 +769,7 @@ class AnilistDiscoveryRepository(
                     }
                     val backdropUrl = primary?.backdropUrl ?: secondary?.backdropUrl
                     val assets = TaizenHeroAssets(
-                        logoUrl = baseLogo,
+                        logoUrl = tvdbLogoCache[id] ?: baseLogo,
                         posterUrl = posterUrl,
                         backdropUrl = backdropUrl,
                     )
@@ -664,10 +780,6 @@ class AnilistDiscoveryRepository(
 
         resolvedList.forEach { (id, assets) ->
             taizenHeroAssetsCache[id] = assets
-            assets.logoUrl?.let { logo ->
-                taizenLogoCache[id] = logo
-                taizenLogoMissIds.remove(id)
-            }
             result[id] = assets
         }
         result
@@ -802,6 +914,49 @@ class AnilistDiscoveryRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun findCanonicalMatch(
+        rawTitle: String,
+        alternateTitle: String? = null,
+        cachedCandidates: List<HomeAnilistAnime> = emptyList(),
+    ): HomeAnilistAnime? = withContext(Dispatchers.IO) {
+        val candidateTitles = listOfNotNull(
+            rawTitle.takeIf { it.isNotBlank() },
+            alternateTitle?.takeIf { it.isNotBlank() && it != rawTitle },
+        )
+        if (candidateTitles.isEmpty()) return@withContext null
+
+        val targetKeys = candidateTitles
+            .map(::canonicalContinueTitleKey)
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (targetKeys.isEmpty()) return@withContext null
+
+        for (key in targetKeys) {
+            val fromCandidates = cachedCandidates.firstOrNull { matchesCanonicalAnilistTitle(it, key) }
+            if (fromCandidates != null) return@withContext fromCandidates
+            canonicalMatchCache[key]?.let { cached ->
+                if (cached.anime != null) return@withContext cached.anime
+                // If primary and alternate both missed previously, return null immediately
+                if (key == targetKeys.last()) return@withContext null
+            }
+        }
+
+        for (title in candidateTitles) {
+            val key = canonicalContinueTitleKey(title)
+            if (key.isBlank()) continue
+            val cleanQuery = sanitizeTitleForAnilistSearch(title)
+            val result = searchAnime(cleanQuery)
+            if (result.isFailure) return@withContext null
+            val match = result.getOrNull()?.firstOrNull { matchesCanonicalAnilistTitle(it, key) }
+            if (match != null) {
+                canonicalMatchCache[key] = OptionalAnilistMatch(match)
+                return@withContext match
+            }
+            canonicalMatchCache[key] = OptionalAnilistMatch(null)
+        }
+        null
     }
 
     suspend fun getExploreCatalog(
@@ -977,7 +1132,7 @@ class AnilistDiscoveryRepository(
                     countryOfOrigin = media.countryOfOrigin?.toString(),
                     synonyms = media.synonyms.orEmpty().filterNotNull().filter { it.isNotBlank() },
                     trailer = parsedTrailer,
-                    nextAiringEpisode = media.nextAiringEpisode?.episode,
+                    nextAiringEpisode = media.nextAiringEpisode?.episode ?: baseAnime.nextAiringEpisode,
                     streamingEpisodes = parsedStreaming,
                     relations = parsedRelations,
                     recommendations = parsedRecs,
@@ -1003,26 +1158,30 @@ class AnilistDiscoveryRepository(
     suspend fun getSeasonEpisodesMetadata(
         anime: HomeAnilistAnime,
         forceRefresh: Boolean = false,
+        knownEpisodeCount: Int? = anime.episodes,
     ): List<KitsuEpisodeMeta> = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
             kitsuEpisodesCache[anime.id]?.let { return@withContext it }
         }
 
-        val (taizenEpisodes, aniZipEpisodes) = coroutineScope {
+        val (aniZipEpisodes, taizenEpisodes) = coroutineScope {
+            val aniZipDeferred = async { fetchAniZipEpisodesMetadata(anime, forceRefresh = forceRefresh) }
             val taizenDeferred = async { fetchTaizenEpisodesMetadata(anime) }
-            val aniZipDeferred = async { fetchAniZipEpisodesMetadata(anime) }
-            taizenDeferred.await() to aniZipDeferred.await()
+            aniZipDeferred.await() to taizenDeferred.await()
         }
 
-        var merged = mergeEpisodeMetadata(taizenEpisodes, aniZipEpisodes)
+        // Prioritize AniZip (TVDB screencaps + English titles) over Taizen so reliable previews appear first
+        var merged = mergeEpisodeMetadata(aniZipEpisodes, taizenEpisodes)
+        val effectiveKnownCount = knownEpisodeCount ?: anime.episodes
         val isReleasing = anime.status == "RELEASING"
 
-        if (needsMoreEpisodeMetadata(merged, anime.episodes, isReleasing)) {
+        if (needsMoreEpisodeMetadata(merged, effectiveKnownCount, isReleasing)) {
             val kitsuEpisodes = fetchAllKitsuEpisodesMetadata(
                 anime = anime,
                 existingMerged = merged,
+                knownEpisodeCount = effectiveKnownCount,
             )
-            merged = mergeEpisodeMetadata(merged, kitsuEpisodes)
+            merged = mergeEpisodeMetadata(aniZipEpisodes, kitsuEpisodes, taizenEpisodes)
         }
 
         if (merged.isNotEmpty()) {
@@ -1034,6 +1193,7 @@ class AnilistDiscoveryRepository(
     private suspend fun fetchAllKitsuEpisodesMetadata(
         anime: HomeAnilistAnime,
         existingMerged: List<KitsuEpisodeMeta>,
+        knownEpisodeCount: Int?,
     ): List<KitsuEpisodeMeta> {
         val kitsuAnimeId = resolveKitsuAnimeId(anime) ?: return emptyList()
         val collected = mutableListOf<KitsuEpisodeMeta>()
@@ -1044,7 +1204,11 @@ class AnilistDiscoveryRepository(
             collected.addAll(firstPage)
 
             if (firstPage.size >= KITSU_PAGE_LIMIT) {
-                val maxEpisodeCap = minOf(totalCount ?: MAX_KITSU_EPISODES, MAX_KITSU_EPISODES)
+                val maxEpisodeCap = listOfNotNull(
+                    totalCount,
+                    knownEpisodeCount,
+                    MAX_KITSU_EPISODES,
+                ).min()
                 val remainingOffsets = ((startOffset + KITSU_PAGE_LIMIT) until maxEpisodeCap step KITSU_PAGE_LIMIT)
                     .toList()
                 for (offsetChunk in remainingOffsets.chunked(5)) {
@@ -1066,17 +1230,18 @@ class AnilistDiscoveryRepository(
         return collected
     }
 
-    private suspend fun fetchAniZipEpisodesMetadata(anime: HomeAnilistAnime): List<KitsuEpisodeMeta> {
-        val byAnilist = fetchAniZipFromUrl("https://api.ani.zip/mappings?anilist_id=${anime.id}")
-        if (byAnilist.isNotEmpty()) return byAnilist
-        val malId = anime.idMal ?: return emptyList()
-        return fetchAniZipFromUrl("https://api.ani.zip/mappings?mal_id=$malId")
+    private suspend fun fetchAniZipEpisodesMetadata(
+        anime: HomeAnilistAnime,
+        forceRefresh: Boolean = false,
+    ): List<KitsuEpisodeMeta> {
+        val root = fetchAniZipMappingJson(anime.id, anime.idMal, forceRefresh = forceRefresh)
+            ?: return emptyList()
+        return parseAniZipEpisodesFromJson(root)
     }
 
-    private suspend fun fetchAniZipFromUrl(url: String): List<KitsuEpisodeMeta> {
+    private fun parseAniZipEpisodesFromJson(root: JsonObject): List<KitsuEpisodeMeta> {
         return try {
-            val body = kitsuClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
-            val episodesObj = json.parseToJsonElement(body).jsonObject["episodes"]
+            val episodesObj = root["episodes"]
                 ?.takeIf { it !is JsonNull }
                 ?.jsonObject
                 ?: return emptyList()
@@ -1084,12 +1249,16 @@ class AnilistDiscoveryRepository(
             episodesObj.entries.mapNotNull { (key, elem) ->
                 val epNum = key.toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
                 val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+                val seasonNumber = obj["seasonNumber"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                val isSpecial = obj["isSpecial"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content == "true"
+                if (isSpecial || seasonNumber == 0) return@mapNotNull null
+
                 val titleObj = obj["title"]?.takeIf { it !is JsonNull }?.jsonObject
-                val title = listOf("en", "x-jat", "ja").firstNotNullOfOrNull { lang ->
+                val rawTitle = listOf("en", "x-jat", "ja").firstNotNullOfOrNull { lang ->
                     titleObj?.get(lang)?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
                         ?.trim()
                         ?.takeIf { it.isNotEmpty() }
-                } ?: "Episode $epNum"
+                }
                 val image = obj["image"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
@@ -1099,17 +1268,24 @@ class AnilistDiscoveryRepository(
                     ?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
+                val airDate = (obj["airDate"] ?: obj["airdate"])
+                    ?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+
+                // Skip empty un-aired future/placeholder entries (e.g. upcoming AniDB slots without metadata/airdate)
+                if (rawTitle == null && image == null && overview == null && airDate == null) {
+                    return@mapNotNull null
+                }
 
                 KitsuEpisodeMeta(
                     number = epNum,
-                    title = title,
+                    title = rawTitle ?: "Episode $epNum",
                     thumbnail = image,
                     durationMinutes = runtime,
                     synopsis = overview,
                 )
             }.sortedBy { it.number }
-        } catch (e: CancellationException) {
-            throw e
         } catch (_: Exception) {
             emptyList()
         }
@@ -1244,9 +1420,19 @@ class AnilistDiscoveryRepository(
                 val epCount = attrs["episodeCount"]?.jsonPrimitive?.intOrNull
                 Triple(id, canonical, epCount)
             }
-            candidates.firstOrNull { (_, _, epCount) ->
+            val targetKeys = anime.searchTitles().map(::canonicalContinueTitleKey).filter { it.isNotBlank() }.toSet()
+            val titleMatched = candidates.filter { (_, canonical, _) ->
+                val normCand = canonicalContinueTitleKey(canonical)
+                normCand in targetKeys || targetKeys.any { t -> normCand == t }
+            }
+            titleMatched.firstOrNull { (_, _, epCount) ->
                 expectedEps != null && epCount == expectedEps
-            }?.first ?: candidates.firstOrNull()?.first
+            }?.first ?: titleMatched.firstOrNull()?.first
+                ?: candidates.firstOrNull { (_, canonical, epCount) ->
+                    val normCand = canonicalContinueTitleKey(canonical)
+                    expectedEps != null && epCount == expectedEps &&
+                        targetKeys.any { t -> normCand.contains(t) || t.contains(normCand) }
+                }?.first
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -1286,6 +1472,8 @@ class AnilistDiscoveryRepository(
                     seasonNumber = 1,
                     anime = rootAnime,
                     episodeCount = eps,
+                    totalEpisodes = rootAnime.episodes,
+                    nextAiringEpisode = detail.nextAiringEpisode,
                 ),
             )
         }
@@ -1360,6 +1548,8 @@ class AnilistDiscoveryRepository(
                 seasonNumber = idx + 1,
                 anime = anime,
                 episodeCount = resolveEpisodeCount(anime, nextEp, fallbackStreamCount),
+                totalEpisodes = anime.episodes,
+                nextAiringEpisode = nextEp,
             )
         }
     }
@@ -1404,7 +1594,7 @@ class AnilistDiscoveryRepository(
                     val relType = edge.relationType?.rawValue ?: return@mapNotNull null
                     AnilistRelationEntry(relationType = relType, anime = relAnime)
                 }
-                Triple(anime, media.nextAiringEpisode?.episode, rels)
+                Triple(anime, anime.nextAiringEpisode, rels)
             }
             if (nodeData != null) {
                 seasonChainNodeCache[mediaId] = nodeData
@@ -1422,15 +1612,15 @@ class AnilistDiscoveryRepository(
         nextAiringEpisode: Int?,
         streamingCount: Int,
     ): Int {
-        val airedSoFar = nextAiringEpisode?.minus(1)?.takeIf { it > 0 }
-        return anime.episodes
-            ?: if (anime.format == "MOVIE") {
-                1
-            } else {
-                airedSoFar
-                    ?: streamingCount.takeIf { it > 0 }
-                    ?: 12
-            }
+        if (anime.format == "MOVIE" && anime.status != "NOT_YET_RELEASED") {
+            return 1
+        }
+        return getAiredEpisodes(
+            totalEpisodes = anime.episodes,
+            nextEpisode = nextAiringEpisode ?: anime.nextAiringEpisode,
+            status = anime.status,
+            airedFallback = streamingCount,
+        )
     }
 
     private fun parseStreamingEpisodeTitle(raw: String, fallbackNum: Int): Pair<Int, String> {
@@ -1475,6 +1665,7 @@ private fun HomeMediaFragment.toDomain(): HomeAnilistAnime? {
         genres = genres.orEmpty().filterNotNull(),
         durationMinutes = duration,
         episodes = episodes,
+        nextAiringEpisode = nextAiringEpisode?.episode,
         averageScore = averageScore,
         format = format?.rawValue,
         status = status?.rawValue,

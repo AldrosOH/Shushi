@@ -174,7 +174,7 @@ fun NavigationPill(
     }
 }
 
-private val NavBarSurfaceColor = Color(0xFF0E1015)
+private val NavBarSurfaceColor = Color(0xFF000000)
 private val NavBarActiveColor = Color.White
 private val NavBarInactiveColor = Color(0xFF8E8E93)
 

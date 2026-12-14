@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.home
 
+import eu.kanade.tachiyomi.data.track.anilist.canonicalContinueTitleKey
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
@@ -107,5 +108,57 @@ class ContinueWatchingDedupeTest {
         assertNull(item.remainingLabel)
         assertEquals("Episode 3", item.subtitle)
         assertEquals(0f, item.progressFraction)
+    }
+
+    @Test
+    fun canonicalTitleKeyUnifiesSubDubAndSeasonVariantsForSameShow() {
+        val variants = listOf(
+            historyEntry(
+                id = 1,
+                animeId = 10L,
+                episodeId = 101L,
+                title = "Chainsaw Man",
+                epNum = 1.0,
+                seenAtEpochMs = 1_000L,
+            ),
+            historyEntry(
+                id = 2,
+                animeId = 20L,
+                episodeId = 204L,
+                title = "Chainsaw Man (Dub)",
+                epNum = 4.0,
+                seenAtEpochMs = 2_000L,
+            ),
+            historyEntry(
+                id = 3,
+                animeId = 30L,
+                episodeId = 307L,
+                title = "Chainsaw Man [Sub]",
+                epNum = 7.0,
+                seenAtEpochMs = 4_000L,
+            ),
+            historyEntry(
+                id = 4,
+                animeId = 40L,
+                episodeId = 405L,
+                title = "Chainsaw Man Season 1",
+                epNum = 5.0,
+                seenAtEpochMs = 3_000L,
+            ),
+        )
+
+        assertEquals(
+            "chainsaw man",
+            canonicalContinueTitleKey("Chainsaw Man (Dub)"),
+        )
+        assertEquals(
+            "chainsaw man",
+            canonicalContinueTitleKey("Chainsaw Man Season 1 [Sub]"),
+        )
+
+        val groups = deduplicateHistoryByNormalizedTitle(variants)
+        assertEquals(1, groups.size)
+        assertEquals(30L, groups[0].latest.animeId)
+        assertEquals(listOf(30L, 40L, 20L, 10L), groups[0].relatedAnimeIds)
     }
 }

@@ -43,6 +43,7 @@ class AnilistAnimeDetailScreen(
             onSelectSeason = viewModel::selectSeason,
             onClickContinueOrWatch = viewModel::onContinueOrWatchClicked,
             onToggleWatchlist = viewModel::toggleWatchlist,
+            onToggleLike = viewModel::toggleLike,
             onClickEpisode = viewModel::streamEpisodeAutomatically,
             onClickRelatedAnime = { related ->
                 navigator.push(AnilistAnimeDetailScreen(related))
@@ -50,7 +51,7 @@ class AnilistAnimeDetailScreen(
             onStreamMatch = viewModel::streamChosenMatch,
             onOpenMatchEpisodes = { match ->
                 viewModel.dismissStreamSheet()
-                navigator.push(AnimeScreen(match.anime.id, fromSource = true))
+                navigator.push(AnimeScreen(match.anime.id, fromSource = true, redirectToAnilist = false))
             },
             onDismissStreamSheet = viewModel::dismissStreamSheet,
             onInstallExtensions = {

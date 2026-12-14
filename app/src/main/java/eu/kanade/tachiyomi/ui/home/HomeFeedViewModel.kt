@@ -17,6 +17,7 @@ import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistFeed
 import eu.kanade.tachiyomi.data.track.anilist.HomeGenreSource
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopGenre
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopPeriod
+import eu.kanade.tachiyomi.data.track.anilist.canonicalContinueTitleKey
 import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,6 +70,11 @@ class HomeFeedViewModel(
     private val searchQuery = MutableStateFlow("")
     private val isSearchVisible = MutableStateFlow(false)
     private val searchState = MutableStateFlow(SearchResultsState())
+    private val extensionSearchState = MutableStateFlow(ExtensionSearchState())
+    private val installedSearchSourcesFlow = MutableStateFlow<List<ExtensionSearchSourceOption>>(emptyList())
+    private val selectedExtensionSourceId = MutableStateFlow<Long?>(null)
+    private val searchInstalledSourcesEnabled = MutableStateFlow(false)
+    private val isResolvingExtensionClick = MutableStateFlow(false)
     private val feedState = MutableStateFlow(FeedUiState(isLoading = true))
     private val streamSheetState = MutableStateFlow<StreamSheetState?>(null)
     private val watchlistLoadingIds = MutableStateFlow<Set<Int>>(emptySet())
@@ -86,6 +92,7 @@ class HomeFeedViewModel(
     private var popularPageJob: Job? = null
     private var searchJob: Job? = null
     private var sourceSearchJob: Job? = null
+    private var extensionSearchJob: Job? = null
     private var streamEpisodeJob: Job? = null
     private var continueMetaJob: Job? = null
     private var currentPopularPage = 1
@@ -133,37 +140,62 @@ class HomeFeedViewModel(
         DialogBundle(stream, loadingIds)
     }
 
-    val state: StateFlow<HomeUiState> = combine(
+    private val searchBundleFlow = combine(
         searchQuery,
         isSearchVisible,
         searchState,
+        extensionSearchState,
+        installedSearchSourcesFlow,
+        selectedExtensionSourceId,
+        searchInstalledSourcesEnabled,
+        isResolvingExtensionClick,
+    ) { values ->
+        SearchUiBundle(
+            query = values[0] as String,
+            isSearchVisible = values[1] as Boolean,
+            anilist = values[2] as SearchResultsState,
+            extension = values[3] as ExtensionSearchState,
+            installedSources = @Suppress("UNCHECKED_CAST") (values[4] as List<ExtensionSearchSourceOption>),
+            selectedSourceId = values[5] as Long?,
+            installedEnabled = values[6] as Boolean,
+            isResolvingClick = values[7] as Boolean,
+        )
+    }
+
+    val state: StateFlow<HomeUiState> = combine(
+        searchBundleFlow,
         feedState,
         watchlistFlow,
         dialogsFlow,
         topSectionsState,
         continueWatchingFlow,
     ) { values ->
-        val query = values[0] as String
-        val searchOpen = values[1] as Boolean
-        val search = values[2] as SearchResultsState
-        val feed = values[3] as FeedUiState
+        val searchBundle = values[0] as SearchUiBundle
+        val feed = values[1] as FeedUiState
 
         @Suppress("UNCHECKED_CAST")
-        val watchlist = values[4] as List<LibraryAnime>
-        val dialogs = values[5] as DialogBundle
-        val topSections = values[6] as TopSectionsBundle
+        val watchlist = values[2] as List<LibraryAnime>
+        val dialogs = values[3] as DialogBundle
+        val topSections = values[4] as TopSectionsBundle
 
         @Suppress("UNCHECKED_CAST")
-        val continueWatching = values[7] as List<ContinueWatchingItem>
+        val continueWatching = values[5] as List<ContinueWatchingItem>
 
         val watchlistKeys = watchlist.mapTo(HashSet()) { streamHelper.normalizeTitle(it.anime.title) }
 
         HomeUiState(
-            searchQuery = query,
-            isSearchVisible = searchOpen || query.isNotBlank(),
-            isSearching = search.isSearching,
-            searchResults = search.results,
-            searchError = search.error,
+            searchQuery = searchBundle.query,
+            isSearchVisible = searchBundle.isSearchVisible || searchBundle.query.isNotBlank(),
+            isSearching = searchBundle.anilist.isSearching,
+            searchResults = searchBundle.anilist.results,
+            searchError = searchBundle.anilist.error,
+            searchInstalledSourcesEnabled = searchBundle.installedEnabled,
+            installedSearchSources = searchBundle.installedSources,
+            selectedInstalledSourceId = searchBundle.selectedSourceId,
+            isSearchingInstalledSources = searchBundle.extension.isSearching,
+            installedSourceResults = searchBundle.extension.results,
+            installedSourceError = searchBundle.extension.error,
+            isResolvingExtensionClick = searchBundle.isResolvingClick,
             isLoadingFeed = feed.isLoading,
             isRefreshing = feed.isRefreshing,
             isLoadingMorePopular = feed.isLoadingMorePopular,
@@ -196,8 +228,25 @@ class HomeFeedViewModel(
 
     init {
         loadFeed(forceRefresh = false)
+        loadInstalledSearchSources()
         observeSearchQuery()
         observeContinueWatchingThumbnails()
+    }
+
+    private fun loadInstalledSearchSources() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val options = streamHelper.getInstallableSources().map { src ->
+                ExtensionSearchSourceOption(
+                    id = src.id,
+                    name = src.name,
+                    lang = src.lang,
+                )
+            }
+            installedSearchSourcesFlow.value = options
+            if (selectedExtensionSourceId.value == null && options.size == 1) {
+                // Keep null as "All sources" or let user pick cleanly
+            }
+        }
     }
 
     private fun observeSearchQuery() {
@@ -210,7 +259,9 @@ class HomeFeedViewModel(
                 .collectLatest { query ->
                     if (query.isBlank()) {
                         searchJob?.cancel()
+                        extensionSearchJob?.cancel()
                         searchState.value = SearchResultsState()
+                        extensionSearchState.value = ExtensionSearchState()
                     } else {
                         performSearch(query)
                     }
@@ -224,11 +275,61 @@ class HomeFeedViewModel(
 
     fun openSearch() {
         isSearchVisible.value = true
+        loadInstalledSearchSources()
     }
 
     fun closeSearch() {
         isSearchVisible.value = false
         searchQuery.value = ""
+        extensionSearchJob?.cancel()
+        extensionSearchState.value = ExtensionSearchState()
+    }
+
+    fun toggleSearchInstalledSources(enabled: Boolean) {
+        searchInstalledSourcesEnabled.value = enabled
+        val q = searchQuery.value.trim()
+        if (enabled && q.isNotBlank()) {
+            performInstalledSourceSearch(q, selectedExtensionSourceId.value)
+        } else if (!enabled) {
+            extensionSearchJob?.cancel()
+            extensionSearchState.value = ExtensionSearchState()
+        }
+    }
+
+    fun selectInstalledSearchSource(sourceId: Long?) {
+        selectedExtensionSourceId.value = sourceId
+        val q = searchQuery.value.trim()
+        if (searchInstalledSourcesEnabled.value && q.isNotBlank()) {
+            performInstalledSourceSearch(q, sourceId)
+        }
+    }
+
+    fun openExtensionSearchResult(item: ExtensionSearchItem) {
+        if (isResolvingExtensionClick.value) return
+        viewModelScope.launch {
+            isResolvingExtensionClick.value = true
+            try {
+                val resolvedAnilist = anilistRepository.findCanonicalMatch(
+                    rawTitle = item.anime.title,
+                    alternateTitle = item.anime.ogTitle,
+                    cachedCandidates = searchState.value.results,
+                )
+
+                if (resolvedAnilist != null) {
+                    _events.send(HomeEvent.OpenAnilistDetail(resolvedAnilist))
+                } else {
+                    _events.send(
+                        HomeEvent.OpenAnimeScreen(
+                            animeId = item.anime.id,
+                            fromSource = true,
+                            redirectToAnilist = false,
+                        ),
+                    )
+                }
+            } finally {
+                isResolvingExtensionClick.value = false
+            }
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -499,6 +600,33 @@ class HomeFeedViewModel(
                     }
                 }
         }
+        if (searchInstalledSourcesEnabled.value) {
+            performInstalledSourceSearch(query, selectedExtensionSourceId.value)
+        }
+    }
+
+    private fun performInstalledSourceSearch(query: String, sourceId: Long?) {
+        extensionSearchJob?.cancel()
+        extensionSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            extensionSearchState.update { it.copy(isSearching = true, error = null) }
+            try {
+                val results = streamHelper.searchCatalogInSources(query = query, sourceId = sourceId)
+                extensionSearchState.value = ExtensionSearchState(
+                    isSearching = false,
+                    results = results,
+                    error = null,
+                )
+            } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                extensionSearchState.update {
+                    it.copy(
+                        isSearching = false,
+                        error = e.message ?: "Extension search failed",
+                    )
+                }
+            }
+        }
     }
 
     fun toggleWatchlist(anime: HomeAnilistAnime) {
@@ -586,7 +714,13 @@ class HomeFeedViewModel(
                 }
                 is AnilistSourceStreamHelper.StreamResolutionResult.OpenAnime -> {
                     dismissStreamSheet()
-                    _events.send(HomeEvent.OpenAnimeScreen(animeId = result.animeId, fromSource = true))
+                    _events.send(
+                        HomeEvent.OpenAnimeScreen(
+                            animeId = result.animeId,
+                            fromSource = true,
+                            redirectToAnilist = false,
+                        ),
+                    )
                 }
                 AnilistSourceStreamHelper.StreamResolutionResult.NoEpisodes -> {
                     streamSheetState.update {
@@ -683,17 +817,22 @@ class HomeFeedViewModel(
                         if (continueThumbCache.containsKey(key)) continue
                         val epInt = item.episodeNumber.toInt().coerceAtLeast(1)
                         val matched = pool.firstOrNull {
-                            normalizeAnimeTitle(it.title) == item.normalizedTitle ||
+                            canonicalContinueTitleKey(it.title) == item.normalizedTitle ||
                                 it.englishTitle?.let { eng ->
-                                    normalizeAnimeTitle(eng) == item.normalizedTitle
+                                    canonicalContinueTitleKey(eng) == item.normalizedTitle
                                 } == true ||
-                                it.romajiTitle?.let { rom -> normalizeAnimeTitle(rom) == item.normalizedTitle } == true
+                                it.romajiTitle?.let { rom -> canonicalContinueTitleKey(rom) == item.normalizedTitle } ==
+                                true
                         } ?: anilistRepository.searchAnime(item.title).getOrNull()?.let { results ->
                             results.firstOrNull {
-                                normalizeAnimeTitle(it.title) == item.normalizedTitle ||
-                                    it.englishTitle?.let { eng -> normalizeAnimeTitle(eng) == item.normalizedTitle } ==
+                                canonicalContinueTitleKey(it.title) == item.normalizedTitle ||
+                                    it.englishTitle?.let { eng ->
+                                        canonicalContinueTitleKey(eng) == item.normalizedTitle
+                                    } ==
                                     true ||
-                                    it.romajiTitle?.let { rom -> normalizeAnimeTitle(rom) == item.normalizedTitle } ==
+                                    it.romajiTitle?.let { rom ->
+                                        canonicalContinueTitleKey(rom) == item.normalizedTitle
+                                    } ==
                                     true
                             } ?: results.firstOrNull()
                         }
@@ -730,6 +869,23 @@ class HomeFeedViewModel(
         val isSearching: Boolean = false,
         val results: List<HomeAnilistAnime> = emptyList(),
         val error: String? = null,
+    )
+
+    private data class ExtensionSearchState(
+        val isSearching: Boolean = false,
+        val results: List<ExtensionSearchItem> = emptyList(),
+        val error: String? = null,
+    )
+
+    private data class SearchUiBundle(
+        val query: String = "",
+        val isSearchVisible: Boolean = false,
+        val anilist: SearchResultsState = SearchResultsState(),
+        val extension: ExtensionSearchState = ExtensionSearchState(),
+        val installedSources: List<ExtensionSearchSourceOption> = emptyList(),
+        val selectedSourceId: Long? = null,
+        val installedEnabled: Boolean = false,
+        val isResolvingClick: Boolean = false,
     )
 
     private data class FeedUiState(
@@ -782,12 +938,33 @@ data class StreamSheetState(
 )
 
 @Immutable
+data class ExtensionSearchSourceOption(
+    val id: Long,
+    val name: String,
+    val lang: String,
+)
+
+@Immutable
+data class ExtensionSearchItem(
+    val anime: Anime,
+    val sourceId: Long,
+    val sourceName: String,
+)
+
+@Immutable
 data class HomeUiState(
     val searchQuery: String = "",
     val isSearchVisible: Boolean = false,
     val isSearching: Boolean = false,
     val searchResults: List<HomeAnilistAnime> = emptyList(),
     val searchError: String? = null,
+    val searchInstalledSourcesEnabled: Boolean = false,
+    val installedSearchSources: List<ExtensionSearchSourceOption> = emptyList(),
+    val selectedInstalledSourceId: Long? = null,
+    val isSearchingInstalledSources: Boolean = false,
+    val installedSourceResults: List<ExtensionSearchItem> = emptyList(),
+    val installedSourceError: String? = null,
+    val isResolvingExtensionClick: Boolean = false,
     val isLoadingFeed: Boolean = true,
     val isRefreshing: Boolean = false,
     val isLoadingMorePopular: Boolean = false,
@@ -823,7 +1000,12 @@ sealed interface HomeEvent {
         val episodeId: Long,
         val hosters: List<Hoster>? = null,
     ) : HomeEvent
-    data class OpenAnimeScreen(val animeId: Long, val fromSource: Boolean) : HomeEvent
+    data class OpenAnimeScreen(
+        val animeId: Long,
+        val fromSource: Boolean,
+        val redirectToAnilist: Boolean = true,
+    ) : HomeEvent
+    data class OpenAnilistDetail(val anime: HomeAnilistAnime) : HomeEvent
     data class WatchlistUpdated(val added: Boolean) : HomeEvent
     data object RequireExtensionForWatchlist : HomeEvent
     data class NoSourceMatchForWatchlist(val anime: HomeAnilistAnime) : HomeEvent
@@ -864,7 +1046,7 @@ internal fun deduplicateHistoryByNormalizedTitle(
     val sorted = historyList.sortedByDescending { it.seenAt?.toEpochMilliseconds() ?: 0L }
     val grouped = linkedMapOf<String, MutableList<HistoryWithRelations>>()
     for (entry in sorted) {
-        val key = normalizeAnimeTitle(entry.title).ifBlank { entry.title.lowercase().trim() }
+        val key = canonicalContinueTitleKey(entry.title).ifBlank { entry.title.lowercase().trim() }
         grouped.getOrPut(key) { mutableListOf() }.add(entry)
     }
     return grouped.map { (key, entries) ->

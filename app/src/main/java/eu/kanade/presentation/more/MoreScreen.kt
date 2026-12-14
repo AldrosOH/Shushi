@@ -60,7 +60,7 @@ import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
 
-private val MoreBgColor = Color(0xFF0C0D11)
+private val MoreBgColor = Color(0xFF000000)
 private val MoreCardColor = Color(0xFF17181E)
 private val MoreCardBorderColor = Color.White.copy(alpha = 0.08f)
 private val MoreDividerColor = Color.White.copy(alpha = 0.06f)

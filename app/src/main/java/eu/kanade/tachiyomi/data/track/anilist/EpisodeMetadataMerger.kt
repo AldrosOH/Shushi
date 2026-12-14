@@ -58,6 +58,13 @@ internal fun needsMoreEpisodeMetadata(
     }
     if (!hasAnyRealData) return true
 
+    // Fetch secondary sources if most previews are missing or only from Taizen's slow/dynamic proxy endpoint
+    val validThumbCount = merged.count {
+        val t = it.thumbnail.orEmpty()
+        t.isNotBlank() && !t.contains("taizen.moe/i/e/", ignoreCase = true)
+    }
+    if (validThumbCount == 0) return true
+
     // Taizen caps responses at 50 items; always fetch more when a series has > 50 episodes or is long-running
     val looksTruncatedAtFifty = merged.size == 50 && (expectedCount == null || expectedCount > 50)
     if (looksTruncatedAtFifty) return true

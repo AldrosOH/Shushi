@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.ui.anime
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +38,7 @@ import eu.kanade.presentation.anime.components.SetIntervalDialog
 import eu.kanade.presentation.browse.components.RemoveAnimeDialog
 import eu.kanade.presentation.category.components.ChangeCategoryDialog
 import eu.kanade.presentation.components.NavigatorAdaptiveSheet
+import eu.kanade.presentation.home.HomeBackground
 import eu.kanade.presentation.more.settings.screen.player.PlayerSettingsGesturesScreen.SkipIntroLengthDialog
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
@@ -57,6 +59,7 @@ import eu.kanade.tachiyomi.ui.browse.migration.season.MigrateSeasonSelectScreen
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
+import eu.kanade.tachiyomi.ui.home.AnilistAnimeDetailScreen
 import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
@@ -80,6 +83,7 @@ import tachiyomi.presentation.core.screens.LoadingScreen
 class AnimeScreen(
     private val animeId: Long,
     val fromSource: Boolean = false,
+    private val redirectToAnilist: Boolean = true,
 ) : Screen(), AssistContentScreen {
 
     private var assistUrl: String? = null
@@ -93,13 +97,39 @@ class AnimeScreen(
         val haptic = LocalHapticFeedback.current
         val scope = rememberCoroutineScope()
         val viewModel = assistedMetroViewModel<AnimeViewModel, AnimeViewModel.Factory> {
-            create(animeId = animeId, isFromSource = fromSource)
+            create(
+                animeId = animeId,
+                isFromSource = fromSource,
+                redirectMode = if (redirectToAnilist) {
+                    AnimeRedirectMode.AUTO
+                } else {
+                    AnimeRedirectMode.DISABLED
+                },
+            )
         }
 
         val state by viewModel.state.collectAsStateWithLifecycle()
+        val redirectResolution by viewModel.redirectResolution.collectAsStateWithLifecycle()
+        val isLiked by viewModel.isLiked.collectAsStateWithLifecycle()
 
-        if (state is AnimeViewModel.State.Loading) {
-            LoadingScreen()
+        LaunchedEffect(redirectResolution) {
+            when (val res = redirectResolution) {
+                is AnimeViewModel.RedirectResolution.Redirect -> {
+                    when (val target = res.target) {
+                        is AnimeViewModel.AnilistRedirectTarget.ById -> {
+                            navigator.replace(AnilistAnimeDetailScreen(target.anilistId))
+                        }
+                        is AnimeViewModel.AnilistRedirectTarget.ByMedia -> {
+                            navigator.replace(AnilistAnimeDetailScreen(target.anime))
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+
+        if (state is AnimeViewModel.State.Loading || redirectResolution !is AnimeViewModel.RedirectResolution.Done) {
+            LoadingScreen(Modifier.background(HomeBackground))
             return
         }
 
@@ -126,6 +156,8 @@ class AnimeScreen(
             snackbarHostState = viewModel.snackbarHostState,
             nextUpdate = successState.anime.expectedNextUpdate,
             isTabletUi = isTabletUi(),
+            isLiked = isLiked,
+            onToggleLike = viewModel::toggleLike,
             episodeSwipeStartAction = viewModel.episodeSwipeStartAction,
             episodeSwipeEndAction = viewModel.episodeSwipeEndAction,
             // AY -->

@@ -46,6 +46,8 @@ class UiPreferences(
         RelationDisplayMode.DESCRIPTION,
     )
 
+    val likedAnimeJson: Preference<String> = preferenceStore.getString("pref_liked_anime_json", "[]")
+
     companion object {
         fun dateFormat(format: String, locale: Locale): DateTimeFormatter = when (format) {
             "" -> DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)

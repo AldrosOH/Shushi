@@ -69,7 +69,6 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -97,27 +96,31 @@ import eu.kanade.tachiyomi.ui.home.AnilistDetailUiState
 import eu.kanade.tachiyomi.ui.home.DetailEpisodeUi
 import eu.kanade.tachiyomi.ui.home.DetailTab
 import eu.kanade.tachiyomi.ui.home.SourceStreamMatch
+import eu.kanade.tachiyomi.util.system.isLikelyNoInternetError
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.ArrowBack
 import mihon.icons.materialsymbols.automirroredrounded.FormatListBulleted
 import mihon.icons.materialsymbols.rounded.Add
+import mihon.icons.materialsymbols.rounded.Bookmark
 import mihon.icons.materialsymbols.rounded.CalendarMonth
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
+import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Info
 import mihon.icons.materialsymbols.rounded.Share
-import mihon.icons.materialsymbols.rounded.Star
 import mihon.icons.materialsymbols.roundedfilled.Layers
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.theme.SfProFontFamily
 import java.util.Locale
+import mihon.icons.materialsymbols.roundedfilled.Bookmark as FilledBookmark
+import mihon.icons.materialsymbols.roundedfilled.Favorite as FilledFavorite
 import mihon.icons.materialsymbols.roundedfilled.Star as FilledStar
 
-private val DetailDividerColor = Color.White.copy(alpha = 0.08f)
-private val DetailButtonBorder = Color.White.copy(alpha = 0.16f)
-private val DetailButtonShape = RoundedCornerShape(8.dp)
+internal val DetailDividerColor = Color.White.copy(alpha = 0.08f)
+internal val DetailButtonBorder = Color.White.copy(alpha = 0.16f)
+internal val DetailButtonShape = RoundedCornerShape(8.dp)
 
 @Composable
 fun AnilistAnimeDetailPage(
@@ -129,6 +132,7 @@ fun AnilistAnimeDetailPage(
     onSelectSeason: (Int) -> Unit,
     onClickContinueOrWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
+    onToggleLike: () -> Unit,
     onClickEpisode: (Int) -> Unit,
     onClickRelatedAnime: (HomeAnilistAnime) -> Unit,
     onStreamMatch: (SourceStreamMatch) -> Unit,
@@ -167,27 +171,56 @@ fun AnilistAnimeDetailPage(
                 }
 
                 anime == null -> {
+                    val context = LocalContext.current
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(24.dp),
-                        contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = state.error ?: "Unable to load anime details",
-                                color = HomeTextSecondary,
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = onRetry,
-                                shape = DetailButtonShape,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color.White,
-                                    contentColor = HomeBackground,
-                                ),
-                            ) {
-                                Text("Retry", fontWeight = FontWeight.SemiBold)
+                        Surface(
+                            onClick = onBack,
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .statusBarsPadding()
+                                .size(40.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = MaterialSymbols.AutoMirroredRounded.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier.align(Alignment.Center),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isLikelyNoInternetError(context, state.error)) {
+                                NoInternetPlaceholder(onRetry = onRetry)
+                            } else {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = state.error ?: "Unable to load anime details",
+                                        color = HomeTextSecondary,
+                                    )
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Button(
+                                        onClick = onRetry,
+                                        shape = DetailButtonShape,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color.White,
+                                            contentColor = HomeBackground,
+                                        ),
+                                    ) {
+                                        Text("Retry", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                             }
                         }
                     }
@@ -217,13 +250,14 @@ fun AnilistAnimeDetailPage(
                                 onBack = onBack,
                                 onWatch = onClickContinueOrWatch,
                                 onToggleWatchlist = onToggleWatchlist,
+                                onToggleLike = onToggleLike,
                             )
                         }
 
                         item(key = "detail_tabs_bar") {
                             KurosawDetailTabBar(
                                 selectedTab = state.selectedTab,
-                                episodeCount = state.totalEpisodeCount,
+                                episodeCount = state.airedEpisodeCount,
                                 relationCount = state.detail?.relations?.size ?: 0,
                                 onSelectTab = onSelectTab,
                             )
@@ -233,7 +267,9 @@ fun AnilistAnimeDetailPage(
                             DetailTab.OVERVIEW -> {
                                 item(key = "detail_overview_content") {
                                     KurosawOverviewSection(
-                                        anime = anime,
+                                        anime = state.activeAnime ?: anime,
+                                        airedEpisodes = state.airedEpisodeCount,
+                                        totalEpisodes = state.plannedTotalEpisodeCount,
                                         detail = state.detail,
                                         isWide = isWide,
                                     )
@@ -272,11 +308,19 @@ fun AnilistAnimeDetailPage(
                                                 .padding(32.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(26.dp),
-                                                color = Color.White,
-                                                strokeWidth = 2.dp,
-                                            )
+                                            if (state.isLoading || state.isLoadingSeasonEpisodes) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(26.dp),
+                                                    color = Color.White,
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = "No episodes aired yet.",
+                                                    color = HomeTextSecondary,
+                                                    fontSize = 14.sp,
+                                                )
+                                            }
                                         }
                                     }
                                 } else {
@@ -398,6 +442,7 @@ private fun KurosawDetailHeader(
     onBack: () -> Unit,
     onWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
+    onToggleLike: () -> Unit,
 ) {
     val context = LocalContext.current
     val heroHeight = if (isWide) 330.dp else 305.dp
@@ -495,28 +540,15 @@ private fun KurosawDetailHeader(
                     }
                 }
             } else {
-                AsyncImage(
+                SeamlessHeroArtwork(
                     model = backdropRequest,
                     contentDescription = anime.title,
-                    contentScale = ContentScale.Crop,
                     alignment = BiasAlignment(0f, -0.50f),
+                    blurRadius = 26.dp,
+                    topVignetteAlpha = 0.28f,
+                    fadeStartFraction = 0.36f,
+                    blurStartFraction = 0.40f,
                     modifier = Modifier.fillMaxSize(),
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.0f to HomeBackground.copy(alpha = 0.28f),
-                                    0.36f to Color.Transparent,
-                                    0.66f to HomeBackground.copy(alpha = 0.72f),
-                                    0.90f to HomeBackground.copy(alpha = 0.96f),
-                                    1.0f to HomeBackground,
-                                ),
-                            ),
-                        ),
                 )
 
                 if (hasYoutubeTrailer) {
@@ -631,8 +663,13 @@ private fun KurosawDetailHeader(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Metadata capsule pills row (Score, Year, Episodes, Format, Genres)
-        val totalEps = state.totalEpisodeCount
+        // Metadata capsule pills row (Score, Year, Episodes Released / Total, Format, Genres)
+        val activeMedia = state.activeAnime ?: anime
+        val airedEps = state.airedEpisodeCount
+        val plannedTotal = state.plannedTotalEpisodeCount
+        val isOngoingOrPartial = activeMedia.status == "RELEASING" ||
+            activeMedia.status == "NOT_YET_RELEASED" ||
+            (plannedTotal != null && plannedTotal != airedEps)
         FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -679,10 +716,26 @@ private fun KurosawDetailHeader(
                 }
             }
 
-            if (totalEps > 0) {
+            if (airedEps > 0 || isOngoingOrPartial) {
+                val releasedLabel = if (isOngoingOrPartial) {
+                    if (airedEps == 1) "1 Episode Released" else "$airedEps Episodes Released"
+                } else {
+                    if (airedEps == 1) "1 Episode" else "$airedEps Episodes"
+                }
                 DetailMetaPill {
                     Text(
-                        text = "$totalEps Episodes",
+                        text = releasedLabel,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            if (plannedTotal != null && plannedTotal > 0 && plannedTotal != airedEps) {
+                DetailMetaPill {
+                    Text(
+                        text = if (plannedTotal == 1) "1 Episode" else "$plannedTotal Episodes",
                         color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
@@ -801,7 +854,7 @@ private fun KurosawDetailHeader(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Centered 5-circle action icons row: Bell, Share, AL, MAL, Star
+        // Centered action icons row: Share, AL, MAL, Like, Bookmark
         val inWatchlist = state.isInWatchlist()
         Row(
             modifier = Modifier
@@ -810,19 +863,6 @@ private fun KurosawDetailHeader(
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DetailCircleAction(
-                highlighted = inWatchlist,
-                enabled = !state.isWatchlistLoading,
-                onClick = onToggleWatchlist,
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_detail_bell),
-                    contentDescription = "Notify",
-                    tint = Color.White,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
-
             DetailCircleAction(
                 onClick = {
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -877,6 +917,22 @@ private fun KurosawDetailHeader(
             }
 
             DetailCircleAction(
+                highlighted = state.isLiked,
+                onClick = onToggleLike,
+            ) {
+                Icon(
+                    imageVector = if (state.isLiked) {
+                        MaterialSymbols.RoundedFilled.FilledFavorite
+                    } else {
+                        MaterialSymbols.Rounded.Favorite
+                    },
+                    contentDescription = "Like",
+                    tint = if (state.isLiked) Color(0xFFFF4D6D) else Color.White,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+
+            DetailCircleAction(
                 highlighted = inWatchlist,
                 enabled = !state.isWatchlistLoading,
                 onClick = onToggleWatchlist,
@@ -890,16 +946,16 @@ private fun KurosawDetailHeader(
                 } else {
                     Icon(
                         imageVector = if (inWatchlist) {
-                            MaterialSymbols.RoundedFilled.FilledStar
+                            MaterialSymbols.RoundedFilled.FilledBookmark
                         } else {
-                            MaterialSymbols.Rounded.Star
+                            MaterialSymbols.Rounded.Bookmark
                         },
                         contentDescription = if (inWatchlist) {
                             stringResource(AMMR.strings.home_in_watchlist)
                         } else {
                             stringResource(AMMR.strings.home_to_watch)
                         },
-                        tint = if (inWatchlist) Color(0xFFFFCA28) else Color.White,
+                        tint = Color.White,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -911,7 +967,7 @@ private fun KurosawDetailHeader(
 }
 
 @Composable
-private fun DetailMetaPill(
+internal fun DetailMetaPill(
     content: @Composable () -> Unit,
 ) {
     Surface(
@@ -929,7 +985,7 @@ private fun DetailMetaPill(
 }
 
 @Composable
-private fun DetailCircleAction(
+internal fun DetailCircleAction(
     highlighted: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
@@ -1081,7 +1137,7 @@ private fun KurosawDetailTabBar(
 }
 
 @Composable
-private fun DetailTabHeaderItem(
+internal fun DetailTabHeaderItem(
     selected: Boolean,
     icon: @Composable (Color) -> Unit,
     label: String,
@@ -1126,7 +1182,7 @@ private fun DetailTabHeaderItem(
 }
 
 @Composable
-private fun EpisodesFilterControlsRow(
+internal fun EpisodesFilterControlsRow(
     sortNewestFirst: Boolean,
     episodeCount: Int,
     isMovie: Boolean,
@@ -1191,15 +1247,23 @@ private fun EpisodesFilterControlsRow(
 @Composable
 private fun KurosawOverviewSection(
     anime: HomeAnilistAnime,
+    airedEpisodes: Int,
+    totalEpisodes: Int?,
     detail: AnilistMediaDetail?,
     isWide: Boolean,
 ) {
     val airedText = remember(anime, detail) { buildAiredDateString(anime, detail) }
     val seasonText = remember(anime) { buildSeasonString(anime) }
-    val rows = remember(anime, detail, airedText, seasonText) {
+    val rows = remember(anime, airedEpisodes, totalEpisodes, detail, airedText, seasonText) {
+        val isOngoing = anime.status == "RELEASING" || anime.status == "NOT_YET_RELEASED"
         listOfNotNull(
             "Type" to formatMediaType(anime.format),
-            anime.episodes?.let { "Episodes" to it.toString() },
+            if (isOngoing || (totalEpisodes != null && totalEpisodes != airedEpisodes)) {
+                "Released" to "$airedEpisodes Episodes"
+            } else {
+                null
+            },
+            totalEpisodes?.let { "Total Episodes" to it.toString() },
             anime.genres.takeIf { it.isNotEmpty() }?.let { "Genres" to it.joinToString(", ") },
             airedText?.let { "Aired" to it },
             anime.status?.let { "Status" to formatMediaStatus(it) },
@@ -1232,7 +1296,7 @@ private fun KurosawOverviewSection(
 }
 
 @Composable
-private fun DetailsColumnBlock(
+internal fun DetailsColumnBlock(
     rows: List<Pair<String, String>>,
     modifier: Modifier = Modifier,
 ) {
@@ -1270,7 +1334,7 @@ private fun DetailsColumnBlock(
 }
 
 @Composable
-private fun DescriptionBlock(
+internal fun DescriptionBlock(
     description: String,
     modifier: Modifier = Modifier,
 ) {
@@ -1329,8 +1393,20 @@ private fun KurosawSeasonsSelectorRow(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    val seasonSubLabel = when {
+                        season.anime.status == "RELEASING" || season.anime.status == "NOT_YET_RELEASED" -> {
+                            val total = season.totalEpisodes
+                            if (total != null && total != season.episodeCount) {
+                                "${season.episodeCount} / $total Released"
+                            } else {
+                                "${season.episodeCount} Released"
+                            }
+                        }
+                        season.episodeCount == 1 -> "1 Episode"
+                        else -> "${season.episodeCount} Episodes"
+                    }
                     Text(
-                        text = "${season.episodeCount} Episodes",
+                        text = seasonSubLabel,
                         color = if (selected) HomeBackground.copy(alpha = 0.72f) else HomeTextSecondary,
                         fontSize = 11.sp,
                     )

@@ -55,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -66,10 +67,12 @@ import eu.kanade.presentation.home.HomeBackground
 import eu.kanade.presentation.home.HomeTextSecondary
 import eu.kanade.presentation.home.KurosawPosterCard
 import eu.kanade.presentation.home.KurosawSurfaceBg
+import eu.kanade.presentation.home.NoInternetPlaceholder
 import eu.kanade.tachiyomi.data.track.anilist.ExploreCatalogFilter
 import eu.kanade.tachiyomi.data.track.anilist.ExploreSortOption
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.ui.explore.ExploreUiState
+import eu.kanade.tachiyomi.util.system.isLikelyNoInternetError
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
@@ -514,33 +517,40 @@ private fun ExploreCatalogGrid(
         }
 
         state.error != null && state.items.isEmpty() -> {
-            Column(
-                modifier = modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Text(
-                    text = state.error,
-                    color = HomeTextSecondary,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                Button(
-                    onClick = onRetry,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = HomeBackground,
-                    ),
+            val context = LocalContext.current
+            if (isLikelyNoInternetError(context, state.error)) {
+                Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                    NoInternetPlaceholder(onRetry = onRetry)
+                }
+            } else {
+                Column(
+                    modifier = modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(
-                        imageVector = MaterialSymbols.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                    Text(
+                        text = state.error,
+                        color = HomeTextSecondary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "Retry", fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = HomeBackground,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Retry", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

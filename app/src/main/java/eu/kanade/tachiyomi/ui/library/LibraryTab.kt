@@ -109,6 +109,9 @@ data object LibraryTab : Tab {
             onCloseSearch = viewModel::closeSearch,
             onSearchQueryChange = viewModel::updateSearchQuery,
             onSearchSubmit = viewModel::submitSearch,
+            onToggleInstalledSourcesSearch = viewModel::toggleSearchInstalledSources,
+            onSelectInstalledSearchSource = viewModel::selectInstalledSearchSource,
+            onClickExtensionSearchResult = viewModel::openExtensionSearchResult,
             onRefresh = viewModel::refresh,
             onWatchNow = viewModel::openWatchNow,
             onOpenDetail = { anime -> navigator.push(AnilistAnimeDetailScreen(anime)) },
@@ -121,7 +124,7 @@ data object LibraryTab : Tab {
             onStreamMatch = viewModel::streamMatch,
             onOpenMatchEpisodes = { match ->
                 viewModel.dismissStreamSheet()
-                navigator.push(AnimeScreen(match.anime.id, fromSource = true))
+                navigator.push(AnimeScreen(match.anime.id, fromSource = true, redirectToAnilist = false))
             },
             onDismissStreamSheet = viewModel::dismissStreamSheet,
             onInstallExtensions = {

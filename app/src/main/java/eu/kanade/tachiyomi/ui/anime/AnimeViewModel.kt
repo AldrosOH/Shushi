@@ -63,11 +63,15 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
+import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.ui.anime.track.TrackItem
+import eu.kanade.tachiyomi.ui.profile.LikedAnimeStore
 import eu.kanade.tachiyomi.util.AniChartApi
 import eu.kanade.tachiyomi.util.episode.getNextUnseen
 import eu.kanade.tachiyomi.util.removeCovers
 import eu.kanade.tachiyomi.util.removeThumbnail
+import eu.kanade.tachiyomi.util.system.isInternetAvailable
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.trimOrNull
 import kotlinx.coroutines.CoroutineScope
@@ -76,7 +80,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -96,6 +102,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import mihon.core.metro.AppCoroutineScope
 import mihon.domain.episode.interactor.FilterEpisodesForDownload
@@ -146,10 +153,16 @@ import kotlin.math.floor
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+enum class AnimeRedirectMode {
+    AUTO,
+    DISABLED,
+}
+
 @AssistedInject
 class AnimeViewModel(
     @Assisted private val animeId: Long,
     @Assisted private val isFromSource: Boolean,
+    @Assisted private val redirectMode: AnimeRedirectMode,
     @AppCoroutineScope private val appScope: CoroutineScope,
     private val context: Context,
     private val libraryPreferences: LibraryPreferences,
@@ -205,6 +218,8 @@ class AnimeViewModel(
     // AM (FILE_SIZE) -->
     storagePreferences: StoragePreferences,
     // <-- AM (FILE_SIZE)
+    private val anilistRepository: AnilistDiscoveryRepository,
+    private val likedAnimeStore: LikedAnimeStore,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -213,7 +228,11 @@ class AnimeViewModel(
     @ManualViewModelAssistedFactoryKey
     @ContributesIntoMap(AppScope::class)
     interface Factory : ManualViewModelAssistedFactory {
-        fun create(animeId: Long, isFromSource: Boolean): AnimeViewModel
+        fun create(
+            animeId: Long,
+            isFromSource: Boolean,
+            redirectMode: AnimeRedirectMode,
+        ): AnimeViewModel
     }
 
     val snackbarHostState: SnackbarHostState = SnackbarHostState()
@@ -265,6 +284,14 @@ class AnimeViewModel(
     // <-- AM (FILE_SIZE)
 
     private val dialog = MutableStateFlow<Dialog?>(null)
+
+    private val redirectToAnilist: Boolean
+        get() = redirectMode == AnimeRedirectMode.AUTO
+
+    private val _redirectResolution = MutableStateFlow<RedirectResolution>(
+        if (redirectMode == AnimeRedirectMode.AUTO) RedirectResolution.Pending else RedirectResolution.Done,
+    )
+    val redirectResolution: StateFlow<RedirectResolution> = _redirectResolution.asStateFlow()
 
     private val isRefreshingData = MutableStateFlow(false)
 
@@ -431,7 +458,62 @@ class AnimeViewModel(
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State.Loading)
 
+    val isLiked: StateFlow<Boolean> = combine(
+        likedAnimeStore.liked,
+        state,
+    ) { _, currentState ->
+        val anime = (currentState as? State.Success)?.anime ?: return@combine false
+        likedAnimeStore.isLiked(anilistId = null, title = anime.title, animeId = anime.id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    fun toggleLike() {
+        val anime = successState?.anime ?: return
+        likedAnimeStore.toggleLikeLocalAnime(anime)
+    }
+
     init {
+        if (redirectToAnilist) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val anime = getAnimeAndEpisodesAndSeasons.awaitAnime(animeId)
+                    val existingTracks = runCatching { getTracks.await(animeId) }.getOrDefault(emptyList())
+                    val aniListTrackId = existingTracks
+                        .firstOrNull { it.trackerId == trackerManager.aniList.id && it.remoteId > 0L }
+                        ?.remoteId
+                        ?.toInt()
+                    if (aniListTrackId != null) {
+                        _redirectResolution.value = RedirectResolution.Redirect(
+                            AnilistRedirectTarget.ById(aniListTrackId),
+                        )
+                        return@launch
+                    }
+
+                    if (!isInternetAvailable(context)) {
+                        _redirectResolution.value = RedirectResolution.Done
+                        return@launch
+                    }
+
+                    val match = withTimeoutOrNull(3_000L) {
+                        anilistRepository.findCanonicalMatch(
+                            rawTitle = anime.title,
+                            alternateTitle = anime.ogTitle,
+                        )
+                    }
+                    if (match != null) {
+                        _redirectResolution.value = RedirectResolution.Redirect(
+                            AnilistRedirectTarget.ByMedia(match),
+                        )
+                    } else {
+                        _redirectResolution.value = RedirectResolution.Done
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _redirectResolution.value = RedirectResolution.Done
+                }
+            }
+        }
+
         // AM -->
         observeTrackers()
         // <-- AM
@@ -450,6 +532,11 @@ class AnimeViewModel(
         }
 
         viewModelScope.launch {
+            if (redirectToAnilist) {
+                val res = _redirectResolution.first { it !is RedirectResolution.Pending }
+                if (res is RedirectResolution.Redirect) return@launch
+            }
+
             // The state loads the entry and its items anyway, so they aren't queried separately
             val loadedState = state.filterIsInstance<State.Success>().first()
             val anime = loadedState.anime
@@ -1914,6 +2001,17 @@ class AnimeViewModel(
         val episodes: List<EpisodeList.Item>,
         val seasons: List<AnimeSeasonItem>,
     )
+
+    sealed interface AnilistRedirectTarget {
+        data class ById(val anilistId: Int) : AnilistRedirectTarget
+        data class ByMedia(val anime: HomeAnilistAnime) : AnilistRedirectTarget
+    }
+
+    sealed interface RedirectResolution {
+        data object Pending : RedirectResolution
+        data object Done : RedirectResolution
+        data class Redirect(val target: AnilistRedirectTarget) : RedirectResolution
+    }
 
     sealed interface State {
         @Immutable

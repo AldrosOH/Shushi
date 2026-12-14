@@ -65,7 +65,7 @@ object PlayerSettingsMainScreen : Screen() {
     fun Content(twoPane: Boolean) {
         val navigator = LocalNavigator.currentOrThrow
         val backPress = LocalBackPress.currentOrThrow
-        val containerColor = if (twoPane) Color(0xFF090A0D) else Color(0xFF0C0D11)
+        val containerColor = Color(0xFF000000)
         val topBarState = rememberTopAppBarState()
 
         Scaffold(

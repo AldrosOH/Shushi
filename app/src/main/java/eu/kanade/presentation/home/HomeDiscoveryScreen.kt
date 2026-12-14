@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -48,12 +49,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -72,7 +76,6 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
@@ -92,8 +95,11 @@ import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopGenre
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopPeriod
 import eu.kanade.tachiyomi.ui.home.ContinueWatchingItem
+import eu.kanade.tachiyomi.ui.home.ExtensionSearchItem
+import eu.kanade.tachiyomi.ui.home.ExtensionSearchSourceOption
 import eu.kanade.tachiyomi.ui.home.HomeUiState
 import eu.kanade.tachiyomi.ui.home.SourceStreamMatch
+import eu.kanade.tachiyomi.util.system.isLikelyNoInternetError
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
@@ -120,6 +126,9 @@ fun HomeDiscoveryScreen(
     onCloseSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSearchSubmit: () -> Unit,
+    onToggleInstalledSourcesSearch: (Boolean) -> Unit,
+    onSelectInstalledSearchSource: (Long?) -> Unit,
+    onClickExtensionSearchResult: (ExtensionSearchItem) -> Unit,
     onRefresh: () -> Unit,
     onWatchNow: (HomeAnilistAnime) -> Unit,
     onOpenDetail: (HomeAnilistAnime) -> Unit,
@@ -173,6 +182,9 @@ fun HomeDiscoveryScreen(
                         onSubmit = onSearchSubmit,
                         onClose = onCloseSearch,
                         onClickAnime = onOpenDetail,
+                        onToggleInstalledSources = onToggleInstalledSourcesSearch,
+                        onSelectInstalledSource = onSelectInstalledSearchSource,
+                        onClickExtensionResult = onClickExtensionSearchResult,
                     )
                 } else {
                     KurosawHomeFeedContent(
@@ -268,7 +280,11 @@ private fun KurosawHomeFeedContent(
         return
     }
 
-    if (state.feedError != null && state.feed.trending.isEmpty() && state.feed.popular.isEmpty()) {
+    val isOnlineCatalogEmptyWithError =
+        state.feedError != null && state.feed.trending.isEmpty() && state.feed.popular.isEmpty()
+
+    if (isOnlineCatalogEmptyWithError && state.continueWatching.isEmpty()) {
+        val context = LocalContext.current
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -276,34 +292,41 @@ private fun KurosawHomeFeedContent(
                 .padding(24.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = state.feedError,
-                    color = HomeTextSecondary,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                Button(
-                    onClick = onRetry,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = HomeBackground,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = MaterialSymbols.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+            if (isLikelyNoInternetError(context, state.feedError)) {
+                NoInternetPlaceholder(onRetry = onRetry)
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = state.feedError.orEmpty(),
+                        color = HomeTextSecondary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "Retry", fontWeight = FontWeight.SemiBold)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = HomeBackground,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Retry", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
         return
     }
+
+    val context = LocalContext.current
+    val isOfflineFeed = isOnlineCatalogEmptyWithError && isLikelyNoInternetError(context, state.feedError)
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -346,6 +369,46 @@ private fun KurosawHomeFeedContent(
                         onClickItem = onContinueWatchingClick,
                         onDismissItem = onDismissContinueWatching,
                     )
+                }
+            }
+
+            if (isOnlineCatalogEmptyWithError) {
+                item(key = "home_offline_catalog_placeholder", contentType = "offline_placeholder") {
+                    Spacer(modifier = Modifier.height(20.dp))
+                    if (isOfflineFeed) {
+                        NoInternetPlaceholder(onRetry = onRetry)
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = state.feedError.orEmpty(),
+                                color = HomeTextSecondary,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Button(
+                                onClick = onRetry,
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.White,
+                                    contentColor = HomeBackground,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = MaterialSymbols.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(text = "Retry", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -637,9 +700,6 @@ private fun HeroPagerDots(
     }
 }
 
-private val HeroFadeMidColor = HomeBackground.copy(alpha = 0.72f)
-private val HeroFadeLowerColor = HomeBackground.copy(alpha = 0.96f)
-
 @Composable
 private fun AppleTvHeroSlide(
     anime: HomeAnilistAnime,
@@ -672,34 +732,14 @@ private fun AppleTvHeroSlide(
             .fillMaxSize()
             .clickable(onClick = onClick),
     ) {
-        AsyncImage(
+        SeamlessHeroArtwork(
             model = heroRequest,
             contentDescription = anime.title,
-            contentScale = ContentScale.Crop,
             alignment = Alignment.TopCenter,
-            modifier = Modifier
-                .fillMaxSize()
-                .drawWithCache {
-                    val startY = size.height * 0.55f
-                    val gradient = Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.42f to HeroFadeMidColor,
-                            0.78f to HeroFadeLowerColor,
-                            1.0f to HomeBackground,
-                        ),
-                        startY = startY,
-                        endY = size.height,
-                    )
-                    onDrawWithContent {
-                        drawContent()
-                        drawRect(
-                            brush = gradient,
-                            topLeft = Offset(0f, startY),
-                            size = size.copy(height = size.height - startY),
-                        )
-                    }
-                },
+            blurRadius = 0.dp,
+            topVignetteAlpha = 0.20f,
+            fadeStartFraction = 0.34f,
+            modifier = Modifier.fillMaxSize(),
         )
 
         Column(
@@ -1214,9 +1254,13 @@ private fun HomeSearchOverlayContent(
     onSubmit: () -> Unit,
     onClose: () -> Unit,
     onClickAnime: (HomeAnilistAnime) -> Unit,
+    onToggleInstalledSources: (Boolean) -> Unit,
+    onSelectInstalledSource: (Long?) -> Unit,
+    onClickExtensionResult: (ExtensionSearchItem) -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
+    val context = LocalContext.current
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
@@ -1303,51 +1347,19 @@ private fun HomeSearchOverlayContent(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        when {
-            state.searchQuery.isBlank() -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = stringResource(AMMR.strings.home_search_placeholder),
-                        color = HomeTextSecondary,
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-            state.isSearching -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
-                }
-            }
-            state.searchError != null -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = state.searchError, color = HomeTextSecondary, fontSize = 14.sp)
-                }
-            }
-            state.searchResults.isEmpty() -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = "No anime found.", color = HomeTextSecondary, fontSize = 14.sp)
-                }
-            }
-            else -> {
+        if (state.searchQuery.isBlank()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
                 Text(
-                    text = stringResource(AMMR.strings.home_search_results),
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = stringResource(AMMR.strings.home_search_placeholder),
+                    color = HomeTextSecondary,
+                    fontSize = 14.sp,
                 )
-                Spacer(modifier = Modifier.height(12.dp))
+            }
+        } else {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(gridColumns),
                     contentPadding = PaddingValues(bottom = 112.dp),
@@ -1355,22 +1367,445 @@ private fun HomeSearchOverlayContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(
-                        items = state.searchResults,
-                        key = { "search_${it.id}" },
-                        contentType = { "poster_card" },
-                    ) { anime ->
-                        val onCardClick = remember(anime.id, onClickAnime) { { onClickAnime(anime) } }
-                        KurosawPosterCard(
-                            anime = anime,
-                            onClick = onCardClick,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(2f / 3f),
+                    when {
+                        state.isSearching -> {
+                            item(
+                                key = "anilist_search_loading",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 36.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
+                                }
+                            }
+                        }
+
+                        state.searchError != null -> {
+                            item(
+                                key = "anilist_search_error",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                if (isLikelyNoInternetError(context, state.searchError)) {
+                                    NoInternetPlaceholder(onRetry = onSubmit)
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 24.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = state.searchError,
+                                            color = HomeTextSecondary,
+                                            fontSize = 14.sp,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        state.searchResults.isEmpty() -> {
+                            item(
+                                key = "anilist_search_empty",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = stringResource(AMMR.strings.home_search_results),
+                                        color = Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = "No anime found.",
+                                        color = HomeTextSecondary,
+                                        fontSize = 13.sp,
+                                    )
+                                }
+                            }
+                        }
+
+                        else -> {
+                            item(
+                                key = "anilist_search_header",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                Text(
+                                    text = stringResource(AMMR.strings.home_search_results),
+                                    color = Color.White,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(bottom = 2.dp),
+                                )
+                            }
+                            items(
+                                items = state.searchResults,
+                                key = { "search_${it.id}" },
+                                contentType = { "poster_card" },
+                            ) { anime ->
+                                val onCardClick = remember(anime.id, onClickAnime) { { onClickAnime(anime) } }
+                                KurosawPosterCard(
+                                    anime = anime,
+                                    onClick = onCardClick,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(2f / 3f),
+                                )
+                            }
+                        }
+                    }
+
+                    item(
+                        key = "installed_sources_search_toggle",
+                        span = { GridItemSpan(maxLineSpan) },
+                    ) {
+                        InstalledSourcesSearchControls(
+                            enabled = state.searchInstalledSourcesEnabled,
+                            sources = state.installedSearchSources,
+                            selectedSourceId = state.selectedInstalledSourceId,
+                            onToggle = onToggleInstalledSources,
+                            onSelectSource = onSelectInstalledSource,
                         )
+                    }
+
+                    if (state.searchInstalledSourcesEnabled) {
+                        when {
+                            state.installedSearchSources.isEmpty() -> {
+                                item(
+                                    key = "ext_search_no_sources",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    Text(
+                                        text = "No anime extensions installed yet.",
+                                        color = HomeTextSecondary,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(vertical = 12.dp),
+                                    )
+                                }
+                            }
+
+                            state.isSearchingInstalledSources -> {
+                                item(
+                                    key = "ext_search_loading",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 20.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Text(
+                                            text = stringResource(AMMR.strings.home_searching_installed_sources),
+                                            color = HomeTextSecondary,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                }
+                            }
+
+                            state.installedSourceError != null -> {
+                                item(
+                                    key = "ext_search_error",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    if (isLikelyNoInternetError(context, state.installedSourceError)) {
+                                        NoInternetPlaceholder(onRetry = onSubmit)
+                                    } else {
+                                        Text(
+                                            text = state.installedSourceError,
+                                            color = HomeTextSecondary,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.padding(vertical = 12.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            state.installedSourceResults.isEmpty() -> {
+                                item(
+                                    key = "ext_search_empty",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    Text(
+                                        text = "No results from selected extension sources.",
+                                        color = HomeTextSecondary,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(vertical = 12.dp),
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                items(
+                                    items = state.installedSourceResults,
+                                    key = { "ext_${it.sourceId}_${it.anime.url}" },
+                                    contentType = { "extension_poster_card" },
+                                ) { extItem ->
+                                    val onExtClick =
+                                        remember(extItem.sourceId, extItem.anime.url, onClickExtensionResult) {
+                                            { onClickExtensionResult(extItem) }
+                                        }
+                                    ExtensionSearchResultCard(
+                                        item = extItem,
+                                        onClick = onExtClick,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(2f / 3f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (state.isResolvingExtensionClick) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun InstalledSourcesSearchControls(
+    enabled: Boolean,
+    sources: List<ExtensionSearchSourceOption>,
+    selectedSourceId: Long?,
+    onToggle: (Boolean) -> Unit,
+    onSelectSource: (Long?) -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val selectedOption = remember(sources, selectedSourceId) {
+        sources.firstOrNull { it.id == selectedSourceId }
+    }
+    val selectedLabel = selectedOption?.name ?: stringResource(AMMR.strings.home_all_installed_sources)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = KurosawCardBg,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp, bottom = 4.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(AMMR.strings.home_search_installed_sources),
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (sources.isEmpty()) {
+                            "No anime extensions installed"
+                        } else {
+                            "${sources.size} installed source${if (sources.size == 1) "" else "s"}"
+                        },
+                        color = HomeTextSecondary,
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = HomeBackground,
+                        checkedTrackColor = Color.White,
+                        uncheckedThumbColor = Color.White.copy(alpha = 0.7f),
+                        uncheckedTrackColor = Color.White.copy(alpha = 0.14f),
+                        uncheckedBorderColor = Color.White.copy(alpha = 0.25f),
+                    ),
+                )
+            }
+
+            if (enabled && sources.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Box {
+                    Surface(
+                        onClick = { menuExpanded = true },
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = selectedLabel,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = if (menuExpanded) {
+                                    MaterialSymbols.Rounded.KeyboardArrowUp
+                                } else {
+                                    MaterialSymbols.Rounded.KeyboardArrowDown
+                                },
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        offset = DpOffset(0.dp, 4.dp),
+                        containerColor = KurosawCardBg,
+                    ) {
+                        val isAllSelected = selectedSourceId == null
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = stringResource(AMMR.strings.home_all_installed_sources),
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isAllSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            },
+                            trailingIcon = if (isAllSelected) {
+                                {
+                                    Icon(
+                                        imageVector = MaterialSymbols.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onSelectSource(null)
+                            },
+                        )
+
+                        sources.forEach { source ->
+                            val isSelected = source.id == selectedSourceId
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "${source.name} (${source.lang.uppercase(Locale.ROOT)})",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            imageVector = MaterialSymbols.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSelectSource(source.id)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExtensionSearchResultCard(
+    item: ExtensionSearchItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(KurosawCardShape)
+            .background(KurosawCardBg)
+            .clickable(onClick = onClick),
+    ) {
+        PosterCardAsyncImage(
+            primaryUrl = item.anime.thumbnailUrl,
+            fallbackUrl = null,
+            contentDescription = item.anime.title,
+            modifier = Modifier
+                .fillMaxSize()
+                .bottomPosterScrim(),
+        )
+
+        Surface(
+            color = Color.Black.copy(alpha = 0.68f),
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(6.dp),
+        ) {
+            Text(
+                text = item.sourceName,
+                color = Color.White,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+
+        Text(
+            text = item.anime.title,
+            color = Color.White,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            lineHeight = 14.sp,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+        )
     }
 }

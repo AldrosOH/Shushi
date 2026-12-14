@@ -37,7 +37,16 @@ fun CollectHomeEvents(
                     )
                 }
                 is HomeEvent.OpenAnimeScreen -> {
-                    navigator.push(AnimeScreen(event.animeId, fromSource = event.fromSource))
+                    navigator.push(
+                        AnimeScreen(
+                            animeId = event.animeId,
+                            fromSource = event.fromSource,
+                            redirectToAnilist = event.redirectToAnilist,
+                        ),
+                    )
+                }
+                is HomeEvent.OpenAnilistDetail -> {
+                    navigator.push(AnilistAnimeDetailScreen(event.anime))
                 }
                 is HomeEvent.WatchlistUpdated -> {
                     val msgRes = if (event.added) {

@@ -16,7 +16,9 @@ import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
+import eu.kanade.tachiyomi.data.track.anilist.getAiredEpisodes
 import eu.kanade.tachiyomi.data.track.anilist.isPlaceholderEpisodeTitle
+import eu.kanade.tachiyomi.ui.profile.LikedAnimeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -72,14 +74,26 @@ data class AnilistDetailUiState(
     val watchlist: List<LibraryAnime> = emptyList(),
     val watchlistNormalizedTitles: Set<String> = emptySet(),
     val isWatchlistLoading: Boolean = false,
+    val isLiked: Boolean = false,
     val autoStreamingEpisode: Int? = null,
     val streamSheetState: StreamSheetState? = null,
 ) {
     val selectedSeason: AnilistSeasonEntry?
         get() = seasons.getOrNull(selectedSeasonIndex)
 
+    val activeAnime: HomeAnilistAnime?
+        get() = selectedSeason?.anime ?: detail?.anime ?: rootAnime
+
+    val airedEpisodeCount: Int
+        get() = selectedSeason?.episodeCount
+            ?: seasons.sumOf { it.episodeCount }.takeIf { seasons.isNotEmpty() }
+            ?: episodes.size
+
+    val plannedTotalEpisodeCount: Int?
+        get() = selectedSeason?.totalEpisodes ?: activeAnime?.episodes
+
     val totalEpisodeCount: Int
-        get() = seasons.sumOf { it.episodeCount }.takeIf { it > 0 } ?: episodes.size
+        get() = airedEpisodeCount
 
     fun isInWatchlist(): Boolean {
         val target = rootAnime ?: detail?.anime ?: return false
@@ -96,6 +110,7 @@ class AnilistDetailViewModel(
     private val imagePrefetcher: AnilistImagePrefetcher,
     private val getLibraryAnime: GetLibraryAnime,
     private val getHistory: GetHistory,
+    private val likedAnimeStore: LikedAnimeStore,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -151,7 +166,16 @@ class AnilistDetailViewModel(
         watchlistFlow,
         historyFlow,
         uiControlsFlow,
-    ) { loadBundle, watchlist, historyList, controls ->
+        likedAnimeStore.liked,
+    ) { values ->
+        val loadBundle = values[0] as DetailLoadBundle
+
+        @Suppress("UNCHECKED_CAST")
+        val watchlist = values[1] as List<LibraryAnime>
+
+        @Suppress("UNCHECKED_CAST")
+        val historyList = values[2] as List<tachiyomi.domain.history.model.HistoryWithRelations>
+        val controls = values[3] as UiControlsBundle
         val watchlistKeys = watchlist.mapTo(HashSet()) { streamHelper.normalizeTitle(it.anime.title) }
         val activeSeason = loadBundle.seasons.getOrNull(loadBundle.selectedSeasonIndex)
         val candidateTitles = buildList {
@@ -165,6 +189,8 @@ class AnilistDetailViewModel(
 
         val continueSeasonNum = activeSeason?.seasonNumber ?: 1
         val continueEpNum = historyMatch?.episodeNumber?.toInt()?.coerceAtLeast(1) ?: 1
+        val targetForLike = loadBundle.rootAnime ?: loadBundle.detail?.anime
+        val liked = targetForLike != null && likedAnimeStore.isLiked(targetForLike.id, targetForLike.title)
 
         AnilistDetailUiState(
             rootAnime = loadBundle.rootAnime,
@@ -185,6 +211,7 @@ class AnilistDetailViewModel(
             watchlist = watchlist,
             watchlistNormalizedTitles = watchlistKeys,
             isWatchlistLoading = controls.isWatchlistLoading,
+            isLiked = liked,
             autoStreamingEpisode = controls.autoStreamingEpisode,
             streamSheetState = controls.streamSheetState,
         )
@@ -243,8 +270,25 @@ class AnilistDetailViewModel(
 
             anilistRepository.getMediaDetail(anilistId, forceRefresh = forceRefresh)
                 .onSuccess { detail ->
+                    val effectiveNextAiring = detail.nextAiringEpisode ?: detail.anime.nextAiringEpisode
+                    val initialCount = if (detail.anime.format == "MOVIE" &&
+                        detail.anime.status != "NOT_YET_RELEASED"
+                    ) {
+                        1
+                    } else {
+                        getAiredEpisodes(
+                            totalEpisodes = detail.anime.episodes,
+                            nextEpisode = effectiveNextAiring,
+                            status = detail.anime.status,
+                            airedFallback = detail.streamingEpisodes.size,
+                        )
+                    }
                     val kitsuDeferred = async {
-                        anilistRepository.getSeasonEpisodesMetadata(detail.anime, forceRefresh = forceRefresh)
+                        anilistRepository.getSeasonEpisodesMetadata(
+                            anime = detail.anime,
+                            forceRefresh = forceRefresh,
+                            knownEpisodeCount = initialCount.takeIf { it > 0 } ?: detail.anime.episodes,
+                        )
                     }
                     val seasonsDeferred = async {
                         anilistRepository.getSeasonChain(detail)
@@ -266,16 +310,12 @@ class AnilistDetailViewModel(
                         }
                     }
 
-                    val airedSoFar = detail.nextAiringEpisode?.minus(1)?.takeIf { it > 0 }
-                    val initialCount = detail.anime.episodes
-                        ?: airedSoFar
-                        ?: detail.streamingEpisodes.size.takeIf { it > 0 }
-                        ?: if (detail.anime.format == "MOVIE") 1 else 12
                     val initialEpisodes = buildEpisodeList(
                         detail = detail,
                         kitsuMeta = emptyList(),
                         seasonNumber = 1,
                         targetCount = initialCount,
+                        nextAiringEpisode = effectiveNextAiring,
                     )
 
                     // Show overview, relations, trailer, and initial episode count right away
@@ -289,10 +329,14 @@ class AnilistDetailViewModel(
                                         seasonNumber = 1,
                                         anime = detail.anime,
                                         episodeCount = initialCount,
+                                        totalEpisodes = detail.anime.episodes,
+                                        nextAiringEpisode = effectiveNextAiring,
                                     ),
                                 )
                             },
-                            episodes = if (current.episodes.isEmpty() || current.episodes.size != initialCount) {
+                            episodes = if (current.episodes.isEmpty() ||
+                                current.episodes.size != initialEpisodes.size
+                            ) {
                                 initialEpisodes
                             } else {
                                 current.episodes
@@ -318,12 +362,14 @@ class AnilistDetailViewModel(
                     val chosenSeason = fullSeasons.getOrNull(selectedIdx)
                     val resolvedSeasonNum = chosenSeason?.seasonNumber ?: 1
                     val resolvedCount = chosenSeason?.episodeCount ?: initialCount
+                    val resolvedNextAiring = chosenSeason?.nextAiringEpisode ?: detail.nextAiringEpisode
 
                     val seasonBaselineEpisodes = buildEpisodeList(
                         detail = detail,
                         kitsuMeta = emptyList(),
                         seasonNumber = resolvedSeasonNum,
                         targetCount = resolvedCount,
+                        nextAiringEpisode = resolvedNextAiring,
                     )
 
                     detailLoadState.update { current ->
@@ -345,6 +391,7 @@ class AnilistDetailViewModel(
                         kitsuMeta = metaEpisodes,
                         seasonNumber = resolvedSeasonNum,
                         targetCount = resolvedCount,
+                        nextAiringEpisode = resolvedNextAiring,
                     )
 
                     detailLoadState.update { current ->
@@ -385,6 +432,7 @@ class AnilistDetailViewModel(
             anime = season.anime,
             kitsuMeta = emptyList(),
             targetCount = season.episodeCount,
+            nextAiringEpisode = season.nextAiringEpisode,
         )
         detailLoadState.update {
             it.copy(
@@ -397,24 +445,32 @@ class AnilistDetailViewModel(
         seasonLoadJob?.cancel()
         seasonLoadJob = viewModelScope.launch {
             val detailDeferred = async { anilistRepository.getMediaDetail(season.anime.id) }
-            val kitsuDeferred = async { anilistRepository.getSeasonEpisodesMetadata(season.anime) }
+            val kitsuDeferred = async {
+                anilistRepository.getSeasonEpisodesMetadata(
+                    anime = season.anime,
+                    knownEpisodeCount = season.episodeCount,
+                )
+            }
 
             val detailResult = detailDeferred.await()
             val kitsuMeta = kitsuDeferred.await()
 
             val seasonDetail = detailResult.getOrNull()
+            val resolvedNextAiring = seasonDetail?.nextAiringEpisode ?: season.nextAiringEpisode
             val eps = if (seasonDetail != null) {
                 buildEpisodeList(
                     detail = seasonDetail,
                     kitsuMeta = kitsuMeta,
                     seasonNumber = season.seasonNumber,
                     targetCount = season.episodeCount,
+                    nextAiringEpisode = resolvedNextAiring,
                 )
             } else {
                 buildEpisodesFromKitsuOrPlaceholder(
                     anime = season.anime,
                     kitsuMeta = kitsuMeta,
                     targetCount = season.episodeCount,
+                    nextAiringEpisode = resolvedNextAiring,
                 )
             }
 
@@ -562,7 +618,13 @@ class AnilistDetailViewModel(
                 }
                 is AnilistSourceStreamHelper.StreamResolutionResult.OpenAnime -> {
                     dismissStreamSheet()
-                    _events.send(HomeEvent.OpenAnimeScreen(animeId = result.animeId, fromSource = true))
+                    _events.send(
+                        HomeEvent.OpenAnimeScreen(
+                            animeId = result.animeId,
+                            fromSource = true,
+                            redirectToAnilist = false,
+                        ),
+                    )
                 }
                 AnilistSourceStreamHelper.StreamResolutionResult.NoEpisodes -> {
                     streamSheetState.update {
@@ -584,11 +646,17 @@ class AnilistDetailViewModel(
         preferredEpisodeForStream = null
     }
 
+    fun toggleLike() {
+        val anime = detailLoadState.value.rootAnime ?: detailLoadState.value.detail?.anime ?: return
+        likedAnimeStore.toggleLike(anime)
+    }
+
     private fun buildEpisodeList(
         detail: AnilistMediaDetail,
         kitsuMeta: List<KitsuEpisodeMeta>,
         seasonNumber: Int,
         targetCount: Int,
+        nextAiringEpisode: Int? = null,
     ): List<DetailEpisodeUi> {
         val anime = detail.anime
 
@@ -603,7 +671,14 @@ class AnilistDetailViewModel(
             emptyMap()
         }
         val kitsuByNumber = kitsuMeta.associateBy { it.number }
-        val count = resolveEffectiveEpisodeCount(anime = anime, targetCount = targetCount, kitsuMeta = kitsuMeta)
+        val count = resolveEffectiveEpisodeCount(
+            anime = anime,
+            targetCount = targetCount,
+            kitsuMeta = kitsuMeta,
+            nextAiringEpisode = nextAiringEpisode,
+        )
+        if (count <= 0) return emptyList()
+
         val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
         val fallbackThumb = anime.bannerImage ?: anime.coverImage
 
@@ -612,9 +687,9 @@ class AnilistDetailViewModel(
             val streamEp = streamByNumber[num]
             val metaTitle = meta?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
             val streamTitle = streamEp?.title?.takeUnless { isPlaceholderEpisodeTitle(it, num) }
-            val resolvedTitle = metaTitle ?: streamTitle ?: "Episode $num"
-            val resolvedThumb = meta?.thumbnail?.takeIf { it.isNotBlank() }
-                ?: streamEp?.thumbnail?.takeIf { it.isNotBlank() }
+            val resolvedTitle = streamTitle ?: metaTitle ?: "Episode $num"
+            val resolvedThumb = streamEp?.thumbnail?.takeIf { it.isNotBlank() }
+                ?: meta?.thumbnail?.takeIf { it.isNotBlank() }
                 ?: fallbackThumb
             val resolvedDescription = meta?.synopsis?.takeIf { it.isNotBlank() }
                 ?: if (streamEp == null && num == 1 && anime.description.isNotBlank()) anime.description else null
@@ -633,9 +708,17 @@ class AnilistDetailViewModel(
         anime: HomeAnilistAnime,
         kitsuMeta: List<KitsuEpisodeMeta>,
         targetCount: Int,
+        nextAiringEpisode: Int? = null,
     ): List<DetailEpisodeUi> {
         val kitsuByNumber = kitsuMeta.associateBy { it.number }
-        val count = resolveEffectiveEpisodeCount(anime = anime, targetCount = targetCount, kitsuMeta = kitsuMeta)
+        val count = resolveEffectiveEpisodeCount(
+            anime = anime,
+            targetCount = targetCount,
+            kitsuMeta = kitsuMeta,
+            nextAiringEpisode = nextAiringEpisode,
+        )
+        if (count <= 0) return emptyList()
+
         val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
         val fallbackThumb = anime.bannerImage ?: anime.coverImage
 
@@ -677,11 +760,32 @@ internal fun resolveEffectiveEpisodeCount(
     anime: HomeAnilistAnime,
     targetCount: Int,
     kitsuMeta: List<KitsuEpisodeMeta>,
+    nextAiringEpisode: Int? = null,
 ): Int {
-    val hasKnownEpisodeCount = anime.episodes != null && anime.episodes > 0
-    if (hasKnownEpisodeCount || anime.format == "MOVIE") {
+    if (anime.status == "NOT_YET_RELEASED") {
+        return 0
+    }
+    if (anime.format == "MOVIE") {
         return targetCount.coerceAtLeast(1)
     }
-    val maxKitsuNum = kitsuMeta.maxOfOrNull { it.number } ?: 0
-    return maxOf(targetCount, maxKitsuNum).coerceAtLeast(1)
+    val effectiveNext = nextAiringEpisode ?: anime.nextAiringEpisode
+    if (effectiveNext != null) {
+        return (effectiveNext - 1).coerceAtLeast(0)
+    }
+    if (anime.status == "FINISHED" && anime.episodes != null && anime.episodes > 0) {
+        return targetCount.coerceAtLeast(0)
+    }
+    val maxKitsuNum = kitsuMeta
+        .filter {
+            !isPlaceholderEpisodeTitle(it.title, it.number) ||
+                !it.thumbnail.isNullOrBlank() ||
+                !it.synopsis.isNullOrBlank()
+        }
+        .maxOfOrNull { it.number } ?: 0
+    val resolved = maxOf(targetCount, maxKitsuNum)
+    return if (anime.episodes != null && anime.episodes > 0) {
+        resolved.coerceAtMost(anime.episodes)
+    } else {
+        resolved
+    }.coerceAtLeast(0)
 }

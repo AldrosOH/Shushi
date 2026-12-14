@@ -45,7 +45,7 @@ import mihon.icons.materialsymbols.roundedfilled.PlayArrow
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.presentation.core.i18n.stringResource
 
-internal val HomeBackground = Color(0xFF0C0D11)
+internal val HomeBackground = Color(0xFF000000)
 internal val HomeSurfaceGlass = Color(0xFF161820).copy(alpha = 0.84f)
 internal val HomeSurfaceBorder = Color.White.copy(alpha = 0.16f)
 internal val HomeAccentBlue = Color(0xFFA8C1FF)
