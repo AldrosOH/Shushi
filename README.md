@@ -1,80 +1,77 @@
-<div align="center">
-
 <a href="https://github.com/AldrosOH/Shushi">
     <img src="./.github/assets/logo.png" alt="Shushi logo" title="Shushi logo" width="110"/>
 </a>
 
 # Shushi
 
-**Shushi** (`com.shushi.app`) is a dark-themed Android anime discovery and streaming app built on [Animiru](https://github.com/animiruorg/Animiru), [Aniyomi](https://github.com/aniyomiorg/aniyomi), and [Mihon](https://github.com/mihonapp/mihon).
+Shushi is an Android anime streaming app based on [Animiru](https://github.com/animiruorg/Animiru), [Aniyomi](https://github.com/aniyomiorg/aniyomi), and [Mihon](https://github.com/mihonapp/mihon).
+
+### Watch anime on Android
+
+Browse, discover, and stream anime, movies, and more from different sources.
+
+[GitHub Repository](https://github.com/AldrosOH/Shushi) · [GitHub Releases](https://github.com/AldrosOH/Shushi/releases/latest)
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-0877d2.svg)](./LICENSE)
-[![Android](https://img.shields.io/badge/Platform-Android-3DDC84.svg)](#building-from-source)
-
-</div>
-
----
+[![Android](https://img.shields.io/badge/Platform-Android-3DDC84.svg)](#)
 
 ## Features
 
-- **Pitch-Dark Kurosaw UI**: Unified `#0C0D11` / `#17181E` dark theme across Discovery, Explore, Detail, Settings, and Player screens with SF Pro typography.
-- **Discovery Home Feed**:
-  - **Featured Anime Hero Carousel** with fetched anime logos and full-bleed backdrops
-  - **Continue Watching** row right below Featured Anime with cross-extension deduplication by anime title, watched progress bar, remaining time, direct playback resume, and quick dismiss
-  - **Special For You**, **Top Weekly / Monthly / All-Time Animes & Movies**, **Top Genre Animes**, **Trending Now**, and **Most Popular**
-- **Explore Catalog**: Browse and filter AniList anime by query, year, season, genres, studio, format, airing status, and sort order.
-- **Anime Detail & Multi-Season Support**: Season-chain navigation, accurate movie and finite-season episode counts, AniZip/Taizen/Kitsu episode metadata & preview enrichment, trailer playback, relations, and one-tap streaming across installed sources.
-- **Built-in Extension & Source Support**: Preinstalls the `AniPM` extension (`eu.kanade.tachiyomi.animeextension.en.anipm`) on first launch alongside full Aniyomi-compatible extension support.
-- **mpv-android Player & Cast**: Hardware-accelerated playback, readable quality tier selector (`4K`, `FULL HD`, `HD`, `MID`, `LOW`), external & internal subtitle/audio tracks, chapters, sleep timer, playback speed presets, and Chromecast support.
-- **Tracking & Library Management**: Sync progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka; local backups; categories; and `Watching Shushi` Discord Rich Presence with episode details and live playback progress.
-
----
+- Browse anime using AniList.
+- Discover trending, popular, and seasonal anime.
+- Continue watching from where you left off.
+- Browse anime by genre, year, season, studio, and format.
+- View anime details, trailers, relations, and multiple seasons.
+- Stream anime from installed extensions and sources.
+- Built-in AniPM extension.
+- Video player powered by mpv-android.
+- Chromecast support.
+- Internal and external subtitle and audio tracks.
+- Track anime progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka.
+- Organize your library with categories.
+- Local backups.
+- Discord Rich Presence.
 
 ## Building from Source
 
-### Prerequisites
-- **JDK 21**
-- **Android SDK** (`ANDROID_HOME` configured)
+### Requirements
 
-### Commands
+- JDK 21
+- Android SDK
+- `ANDROID_HOME` configured
+
+### Build
 
 ```bash
-# Check formatting and run unit tests
+# Run tests
 ./gradlew :app:spotlessCheck :app:testDebugUnitTest
 
-# Build debug APK (com.shushi.app.dev)
+# Build debug APK
 ./gradlew :app:assembleDebug
 
-# Build minified release APK (com.shushi.app)
+# Build release APK
 ./gradlew :app:assembleRelease
 ```
 
-*(On Windows PowerShell, use `.\gradlew.bat`.)*
+On Windows, use `.\gradlew.bat` instead.
 
----
+## App Information
 
-## App Info
-
-- **App Name:** Shushi
-- **Developer:** Shushi ([AldrosOH](https://github.com/AldrosOH))
-- **Package ID:** `com.shushi.app` (Debug: `com.shushi.app.dev`)
-
----
+- **Name:** Shushi
+- **Developer:** [AldrosOH](https://github.com/AldrosOH)
+- **Package:** `com.shushi.app`
 
 ## Credits
 
-Shushi builds on the open-source foundations of:
+Shushi is built on the open-source projects:
+
 - [Animiru](https://github.com/animiruorg/Animiru)
 - [Aniyomi](https://github.com/aniyomiorg/aniyomi)
 - [Mihon](https://github.com/mihonapp/mihon)
 
----
-
 ## Disclaimer
 
-The developer(s) of this application have no affiliation with any third-party content providers or external APIs. Shushi hosts zero video or media content.
-
----
+Shushi is not affiliated with any third-party content providers or external APIs. The application does not host or distribute any video or media content.
 
 ## License
 
