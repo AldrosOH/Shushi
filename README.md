@@ -14,6 +14,19 @@ Browse, discover, and stream anime, movies, and more from different sources.
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-0877d2.svg)](./LICENSE)
 [![Android](https://img.shields.io/badge/Platform-Android-3DDC84.svg)](#)
+## Screenshots
+
+<p align="center">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214312_Shushi.webp" width="30%">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214320_Shushi.webp" width="30%">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214325_Shushi.webp" width="30%">
+</p>
+
+<p align="center">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214332_Shushi.webp" width="30%">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214335_Shushi.webp" width="30%">
+&#x20; <img src="./.github/assets/Screenshot_20261214_214340_Shushi.webp" width="30%">
+</p>
 
 ## Features
 
@@ -25,10 +38,8 @@ Browse, discover, and stream anime, movies, and more from different sources.
 - Stream anime from installed extensions and sources.
 - Built-in AniPM extension.
 - Video player powered by mpv-android.
-- Chromecast support.
 - Internal and external subtitle and audio tracks.
 - Track anime progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka.
-- Organize your library with categories.
 - Local backups.
 - Discord Rich Presence.
 
