@@ -93,15 +93,19 @@ import eu.kanade.presentation.components.AppStateBanners
 import eu.kanade.presentation.components.DownloadedOnlyBannerBackgroundColor
 import eu.kanade.presentation.components.IncognitoModeBannerBackgroundColor
 import eu.kanade.presentation.components.IndexingBannerBackgroundColor
+import eu.kanade.presentation.home.ExpandedSpotifyThemePlayerDialog
+import eu.kanade.presentation.home.FloatingThemeMiniPlayerButton
 import eu.kanade.presentation.more.AppMigratingScreen
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
 import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.DefaultNavigatorScreenTransition
+import eu.kanade.presentation.util.isTabletUi
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.download.DownloadCache
+import eu.kanade.tachiyomi.data.music.AnimeThemePlaybackManager
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.extension.ExtensionManager
@@ -317,7 +321,29 @@ class MainActivity : BaseActivity() {
                                     .background(MaterialTheme.colorScheme.surfaceContainer),
                             )
                         }
+
+                        val isBottomNavOnScreen =
+                            navigator.lastItem is HomeScreen &&
+                                !isTabletUi() &&
+                                HomeScreen.isBottomNavVisible
+
+                        if (AnimeThemePlaybackManager.hasActiveTrack && !AnimeThemePlaybackManager.isExpanded) {
+                            FloatingThemeMiniPlayerButton(
+                                onClick = { AnimeThemePlaybackManager.expand() },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .windowInsetsPadding(WindowInsets.navigationBars)
+                                    .padding(
+                                        end = 14.dp,
+                                        bottom = if (isBottomNavOnScreen) 72.dp else 14.dp,
+                                    ),
+                            )
+                        }
                     }
+                }
+
+                if (AnimeThemePlaybackManager.isExpanded && AnimeThemePlaybackManager.hasActiveTrack) {
+                    ExpandedSpotifyThemePlayerDialog()
                 }
 
                 // Pop source-related screens when incognito mode is turned off
@@ -707,6 +733,12 @@ class MainActivity : BaseActivity() {
                 }
                 null
             }
+            INTENT_OPEN_THEME_PLAYER -> {
+                if (AnimeThemePlaybackManager.hasActiveTrack) {
+                    AnimeThemePlaybackManager.expand()
+                }
+                null
+            }
             INTENT_SEARCH -> {
                 val query = intent.getStringExtra(INTENT_SEARCH_QUERY)
                 if (!query.isNullOrEmpty()) {
@@ -772,6 +804,7 @@ class MainActivity : BaseActivity() {
     }
 
     companion object {
+        const val INTENT_OPEN_THEME_PLAYER = "eu.kanade.tachiyomi.OPEN_THEME_PLAYER"
         const val INTENT_SEARCH = "eu.kanade.tachiyomi.ANIMESEARCH"
         const val INTENT_SEARCH_QUERY = "query"
         const val INTENT_SEARCH_FILTER = "filter"

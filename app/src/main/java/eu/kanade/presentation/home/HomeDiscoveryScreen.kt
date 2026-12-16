@@ -710,7 +710,14 @@ private fun AppleTvHeroSlide(
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
-    val imageUrl = heroPosterUrl ?: anime.coverImage ?: heroBackdropUrl ?: anime.bannerImage
+    val fallbackCoverUrl = anime.coverImage ?: anime.bannerImage
+    var committedUnderlayUrl by remember(anime.id) { mutableStateOf(fallbackCoverUrl) }
+    var primaryHeroFailed by remember(heroPosterUrl, anime.id) { mutableStateOf(false) }
+    val imageUrl = if (primaryHeroFailed) {
+        committedUnderlayUrl ?: fallbackCoverUrl
+    } else {
+        heroPosterUrl ?: fallbackCoverUrl
+    }
     val heroRequest = remember(imageUrl, isWide, context) {
         HomeImageRequests.heroPoster(context, imageUrl, isWide = isWide)
     }
@@ -732,6 +739,22 @@ private fun AppleTvHeroSlide(
             .fillMaxSize()
             .clickable(onClick = onClick),
     ) {
+        val underlayUrl = committedUnderlayUrl
+        val hasFallbackUnderlay = underlayUrl != null && imageUrl != underlayUrl
+        if (hasFallbackUnderlay) {
+            val fallbackRequest = remember(underlayUrl, isWide, context) {
+                HomeImageRequests.heroPoster(context, underlayUrl, isWide = isWide)
+            }
+            SeamlessHeroArtwork(
+                model = fallbackRequest,
+                contentDescription = null,
+                alignment = Alignment.TopCenter,
+                blurRadius = 0.dp,
+                topVignetteAlpha = 0.20f,
+                fadeStartFraction = 0.34f,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         SeamlessHeroArtwork(
             model = heroRequest,
             contentDescription = anime.title,
@@ -739,6 +762,17 @@ private fun AppleTvHeroSlide(
             blurRadius = 0.dp,
             topVignetteAlpha = 0.20f,
             fadeStartFraction = 0.34f,
+            containerBackground = if (hasFallbackUnderlay) Color.Transparent else HomeBackground,
+            onSuccess = {
+                if (imageUrl != null && imageUrl != committedUnderlayUrl) {
+                    committedUnderlayUrl = imageUrl
+                }
+            },
+            onError = {
+                if (!primaryHeroFailed && imageUrl != fallbackCoverUrl) {
+                    primaryHeroFailed = true
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         )
 

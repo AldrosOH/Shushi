@@ -11,11 +11,16 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,6 +42,7 @@ import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.source.model.StubSource
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.source.local.isLocal
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 
 @Inject
@@ -55,7 +61,8 @@ class AnilistSourceStreamHelper(
     private val setAnimeCategories: SetAnimeCategories,
     private val libraryPreferences: LibraryPreferences,
 ) {
-    private val searchDispatcher = Dispatchers.IO.limitedParallelism(5)
+    private val searchDispatcher = Dispatchers.IO.limitedParallelism(6)
+    private val autoMatchCache = ConcurrentHashMap<String, List<SourceStreamMatch>>()
 
     suspend fun getInstallableSources(): List<AnimeSource> {
         val enabledLanguages = sourcePreferences.enabledLanguages.get()
@@ -181,6 +188,51 @@ class AnilistSourceStreamHelper(
         }
     }
 
+    private suspend fun findSeenDbMatches(
+        target: HomeAnilistAnime,
+        watchlist: List<LibraryAnime>,
+        seasonNumber: Int,
+        rootSeriesTitles: List<String>,
+    ): List<SourceStreamMatch> {
+        val seenAnime = try {
+            animeRepository.getSeenAnimeNotInLibrary()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (seenAnime.isEmpty()) return emptyList()
+        val watchlistIds = watchlist.mapTo(HashSet()) { it.anime.id }
+        val seasonTargets = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
+        val rootNorms = rootSeriesTitles.map(::normalizeTitle).filter { it.isNotBlank() }.toSet()
+
+        return seenAnime
+            .filter { it.id !in watchlistIds }
+            .mapNotNull { local ->
+                val scored = scoreSeasonCandidate(
+                    candidateTitle = local.title,
+                    seasonTargets = seasonTargets,
+                    rootNorms = rootNorms,
+                    seasonNumber = seasonNumber,
+                    targetAnimeId = target.id,
+                    rootAnimeId = null,
+                )
+                if (scored.score >= 45) {
+                    val src = sourceManager.getOrStub(local.source)
+                    SourceStreamMatch(
+                        anime = local,
+                        source = src,
+                        matchScore = scored.score + if (!scored.isBaseOnlyMatch) 15 else 0,
+                        inWatchlist = false,
+                        isBaseSeriesFallback = scored.isBaseOnlyMatch,
+                    )
+                } else {
+                    null
+                }
+            }
+            .sortedByDescending { it.matchScore }
+    }
+
     suspend fun autoStreamEpisode(
         target: HomeAnilistAnime,
         episodeNumber: Int,
@@ -189,15 +241,51 @@ class AnilistSourceStreamHelper(
         cumulativeEpisodeOffset: Int = 0,
         rootSeriesTitles: List<String> = emptyList(),
     ): AutoStreamResult {
-        val sources = getInstallableSources()
-        val localMatches = findLocalWatchlistMatches(
+        val cacheKey = "${target.id}_$seasonNumber"
+        val cachedMatches = autoMatchCache[cacheKey].orEmpty()
+        val localWatchlistMatches = findLocalWatchlistMatches(
             target = target,
             watchlist = watchlist,
             seasonNumber = seasonNumber,
             rootSeriesTitles = rootSeriesTitles,
         )
+        val seenDbMatches = findSeenDbMatches(
+            target = target,
+            watchlist = watchlist,
+            seasonNumber = seasonNumber,
+            rootSeriesTitles = rootSeriesTitles,
+        )
+        val localAndCached = (cachedMatches + localWatchlistMatches + seenDbMatches)
+            .distinctBy { it.anime.id }
+            .sortedWith(
+                compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                    .thenByDescending { it.matchScore }
+                    .thenBy { it.anime.title },
+            )
 
-        if (sources.isEmpty() && localMatches.isEmpty()) {
+        // 1. Try instant local/cached source entries before touching network search
+        val attemptedIds = ConcurrentHashMap.newKeySet<Long>()
+        for (candidate in localAndCached.filter { !it.isBaseSeriesFallback }.take(2)) {
+            attemptedIds.add(candidate.anime.id)
+            val resolved = resolveSeasonAwareStream(
+                match = candidate,
+                seasonTarget = target,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+                strictSeasonCheck = false,
+            )
+            if (resolved is StreamResolutionResult.PlayEpisode) {
+                return AutoStreamResult.ReadyToPlay(
+                    animeId = resolved.animeId,
+                    episodeId = resolved.episodeId,
+                    hosters = resolved.hosters,
+                )
+            }
+        }
+
+        val sources = getInstallableSources()
+        if (sources.isEmpty() && localAndCached.isEmpty()) {
             return AutoStreamResult.FallbackToPicker(
                 matches = emptyList(),
                 hasInstalledSources = false,
@@ -205,17 +293,128 @@ class AnilistSourceStreamHelper(
             )
         }
 
-        val allMatches = if (sources.isNotEmpty()) {
-            searchSourcesProgressively(
-                target = target,
-                sources = sources,
-                initialMatches = localMatches,
-                seasonNumber = seasonNumber,
-                rootSeriesTitles = rootSeriesTitles,
-                onMatchesUpdated = {},
+        val pinnedSources = sourcePreferences.pinnedSources.get()
+        val hasPinnedSources = sources.any { "${it.id}" in pinnedSources }
+        val seasonTargets = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
+        val rootNorms = rootSeriesTitles.map(::normalizeTitle).filter { it.isNotBlank() }.toSet()
+        val queryList = buildSeasonSearchQueries(target, seasonNumber, rootSeriesTitles)
+
+        val matchesMutex = Mutex()
+        val accumulated = localAndCached.toMutableList()
+        val seenIds = localAndCached.mapTo(HashSet()) { it.anime.id }
+        val fastWinner = CompletableDeferred<AutoStreamResult.ReadyToPlay?>()
+
+        if (sources.isNotEmpty()) {
+            coroutineScope {
+                val searchJobs = sources.map { source ->
+                    async(searchDispatcher) {
+                        val isPinned = "${source.id}" in pinnedSources
+                        val results = searchSingleSourceWithQueries(
+                            source = source,
+                            queries = queryList,
+                            earlyStopTargets = seasonTargets,
+                        )
+                        if (results.isEmpty() || !isActive || fastWinner.isCompleted) return@async
+
+                        val scored = results.mapNotNull { candidate ->
+                            val scoredResult = scoreSeasonCandidate(
+                                candidateTitle = candidate.title,
+                                seasonTargets = seasonTargets,
+                                rootNorms = rootNorms,
+                                seasonNumber = seasonNumber,
+                                targetAnimeId = target.id,
+                                rootAnimeId = null,
+                            )
+                            if (!scoredResult.isBaseOnlyMatch && scoredResult.score < 45) return@mapNotNull null
+                            if (scoredResult.isBaseOnlyMatch && scoredResult.score <= 0) return@mapNotNull null
+                            val pinnedBonus = if (isPinned) 10 else 0
+                            SourceStreamMatch(
+                                anime = candidate,
+                                source = source,
+                                matchScore = scoredResult.score + pinnedBonus,
+                                inWatchlist = candidate.favorite,
+                                isBaseSeriesFallback = scoredResult.isBaseOnlyMatch,
+                            )
+                        }
+                        if (scored.isEmpty()) return@async
+
+                        val sortedSnapshot = matchesMutex.withLock {
+                            scored.forEach { match ->
+                                if (seenIds.add(match.anime.id)) {
+                                    accumulated.add(match)
+                                }
+                            }
+                            accumulated.sortedWith(
+                                compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                                    .thenByDescending { it.matchScore }
+                                    .thenBy { it.anime.title },
+                            )
+                        }
+
+                        // Give pinned sources a short 180ms head start before an unpinned source claims early win
+                        if (hasPinnedSources && !isPinned) {
+                            delay(180L)
+                        }
+                        if (fastWinner.isCompleted || !isActive) return@async
+
+                        val bestSourceCandidate = scored
+                            .filter { !it.isBaseSeriesFallback && it.matchScore >= 65 }
+                            .maxByOrNull { it.matchScore }
+                            ?: return@async
+
+                        if (!attemptedIds.add(bestSourceCandidate.anime.id)) return@async
+                        val resolved = resolveSeasonAwareStream(
+                            match = bestSourceCandidate,
+                            seasonTarget = target,
+                            seasonNumber = seasonNumber,
+                            episodeNumber = episodeNumber,
+                            cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+                            strictSeasonCheck = false,
+                        )
+                        if (resolved is StreamResolutionResult.PlayEpisode) {
+                            autoMatchCache[cacheKey] = sortedSnapshot
+                            if (fastWinner.complete(
+                                    AutoStreamResult.ReadyToPlay(
+                                        animeId = resolved.animeId,
+                                        episodeId = resolved.episodeId,
+                                        hosters = resolved.hosters,
+                                    ),
+                                )
+                            ) {
+                                this@coroutineScope.coroutineContext.cancelChildren()
+                            }
+                        }
+                    }
+                }
+
+                launch {
+                    searchJobs.awaitAll()
+                    if (!fastWinner.isCompleted) {
+                        fastWinner.complete(null)
+                    }
+                }
+
+                val won = fastWinner.await()
+                if (won != null) {
+                    return@coroutineScope
+                }
+            }
+        }
+
+        if (fastWinner.isCompleted) {
+            val won = fastWinner.getCompleted()
+            if (won != null) return won
+        }
+
+        val allMatches = matchesMutex.withLock {
+            accumulated.sortedWith(
+                compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                    .thenByDescending { it.matchScore }
+                    .thenBy { it.anime.title },
             )
-        } else {
-            localMatches
+        }
+        if (allMatches.isNotEmpty()) {
+            autoMatchCache[cacheKey] = allMatches
         }
 
         if (allMatches.isEmpty()) {
@@ -226,8 +425,10 @@ class AnilistSourceStreamHelper(
             )
         }
 
-        // First try candidates that specifically match this season (or FetchType.Seasons containers)
-        val specificCandidates = allMatches.filter { !it.isBaseSeriesFallback }.take(3)
+        // Fallback pass across remaining specific candidates not yet attempted during fast race
+        val specificCandidates = allMatches
+            .filter { !it.isBaseSeriesFallback && it.anime.id !in attemptedIds }
+            .take(3)
         for (candidate in specificCandidates) {
             val resolved = resolveSeasonAwareStream(
                 match = candidate,
@@ -423,6 +624,8 @@ class AnilistSourceStreamHelper(
                 cumulativeEpisodeOffset = 0,
                 strictEpisodeMatch = strictHosterCheck,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to resolve season container ${match.anime.title}" }
             StreamResolutionResult.OpenAnime(match.anime.id)
@@ -432,7 +635,7 @@ class AnilistSourceStreamHelper(
     private suspend fun ensureSyncedEpisodes(match: SourceStreamMatch): List<Episode> {
         var episodes = getEpisodesByAnimeId.await(match.anime.id, applyScanlatorFilter = true)
         if (episodes.isEmpty()) {
-            withTimeoutOrNull(15.seconds) {
+            withTimeoutOrNull(12.seconds) {
                 updateAnimeFromRemote.awaitEpisodesUpdate(
                     source = match.source,
                     anime = match.anime,
@@ -495,6 +698,8 @@ class AnilistSourceStreamHelper(
                 episodeId = targetEpisode.id,
                 hosters = hosters?.takeIf { it.isNotEmpty() },
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to stream match ${match.anime.title}" }
             StreamResolutionResult.Error(e.message ?: "ERROR")
@@ -506,9 +711,11 @@ class AnilistSourceStreamHelper(
         anime: Anime,
         source: AnimeSource,
     ): List<Hoster>? {
-        return withTimeoutOrNull(15.seconds) {
+        return withTimeoutOrNull(12.seconds) {
             try {
                 episodeLoader.getHosters(episode, anime, source)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 emptyList()
             }
@@ -543,6 +750,8 @@ class AnilistSourceStreamHelper(
                             .map { it.toDomainAnime(source.id) }
                             .distinctBy { it.url }
                             .let { networkToLocalAnime(it) }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         emptyList()
                     }
@@ -680,11 +889,12 @@ class AnilistSourceStreamHelper(
     private suspend fun searchSingleSourceWithQueries(
         source: AnimeSource,
         queries: List<String>,
+        earlyStopTargets: List<String>? = null,
     ): List<Anime> {
         val collected = mutableListOf<Anime>()
         val seenUrls = HashSet<String>()
         for (query in queries) {
-            val result = withTimeoutOrNull(12.seconds) {
+            val result = withTimeoutOrNull(8.seconds) {
                 try {
                     val page = source.getSearchAnime(1, query, source.getFilterList())
                     page.animes
@@ -692,6 +902,8 @@ class AnilistSourceStreamHelper(
                         .map { it.toDomainAnime(source.id) }
                         .distinctBy { it.url }
                         .let { networkToLocalAnime(it) }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     emptyList()
                 }
@@ -702,6 +914,11 @@ class AnilistSourceStreamHelper(
                 }
             }
             if (collected.size >= 6) break
+            if (!earlyStopTargets.isNullOrEmpty() &&
+                result.any { scoreRawTitles(it.title, earlyStopTargets) >= 78 }
+            ) {
+                break
+            }
         }
         return collected
     }

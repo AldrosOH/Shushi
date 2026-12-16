@@ -18,6 +18,7 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import animiru.domain.player.interactor.TrackSelect
+import animiru.domain.player.model.Anime4kMode
 import animiru.domain.player.model.ArtType
 import animiru.domain.player.model.CustomKeyCodes
 import animiru.domain.player.model.PlayerOrientation
@@ -227,7 +228,7 @@ class PlayerViewModel(
     private val downloadPreferences: DownloadPreferences,
     private val trackPreferences: TrackPreferences,
     private val playerPreferences: PlayerPreferences,
-    decoderPreferences: DecoderPreferences,
+    private val decoderPreferences: DecoderPreferences,
     private val gesturePreferences: GesturePreferences,
     private val audioPreferences: AudioPreferences,
     private val subtitlePreferences: SubtitlePreferences,
@@ -567,6 +568,13 @@ class PlayerViewModel(
 
     fun setPropertyString(property: String, value: String) {
         mpv.setPropertyString(property, value)
+    }
+
+    fun updateAnime4kMode(mode: Anime4kMode) {
+        decoderPreferences.anime4kMode.set(mode)
+        viewModelScope.launch(Dispatchers.IO) {
+            player.applyAnime4kMode(mode)
+        }
     }
 
     fun setPropertyNode(property: String, value: MPVNode) {
@@ -1598,6 +1606,29 @@ class PlayerViewModel(
 
             try {
                 coroutineScope {
+                    val fallbackWatcherJob = if (hosterIndex == -1) {
+                        launch {
+                            delay(700L)
+                            if (hasFoundPreferredVideo.get() ||
+                                uiData.value.selectedHosterVideoIndex != Pair(-1, -1)
+                            ) {
+                                return@launch
+                            }
+                            val (bestHosterIdx, bestVideoIdx) =
+                                hosterLoader.selectBestVideo(stateData.value.hosterState)
+                            if (bestHosterIdx != -1 && hasFoundPreferredVideo.compareAndSet(false, true)) {
+                                val video = (stateData.value.hosterState[bestHosterIdx] as HosterState.Ready)
+                                    .videoList[bestVideoIdx]
+                                val success = loadVideo(video, bestHosterIdx, bestVideoIdx)
+                                if (!success) {
+                                    hasFoundPreferredVideo.set(false)
+                                }
+                            }
+                        }
+                    } else {
+                        null
+                    }
+
                     hosterList.mapIndexed { hosterIdx, hoster ->
                         async {
                             val hosterState = episodeLoader.loadHosterVideos(source, hoster)
@@ -1634,6 +1665,8 @@ class PlayerViewModel(
                             }
                         }
                     }.awaitAll()
+
+                    fallbackWatcherJob?.cancel()
 
                     if (hasFoundPreferredVideo.compareAndSet(false, true)) {
                         if (uiData.value.selectedHosterVideoIndex == Pair(-1, -1)) {
@@ -2578,7 +2611,7 @@ class PlayerViewModel(
         if (!stateData.value.hasNextEpisode || duration <= 0) return
         val remaining = duration - position
         val progress = position.toDouble() / duration.toDouble()
-        if (remaining > 60 && progress < 0.85) return
+        if (remaining > 90 && progress < 0.80) return
 
         val anime = stateData.value.currentAnime ?: return
         val source = stateData.value.currentSource ?: return

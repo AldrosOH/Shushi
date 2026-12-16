@@ -38,6 +38,8 @@ Browse, discover, and stream anime, movies, and more from different sources.
 - Stream anime from installed extensions and sources.
 - Built-in AniPM extension.
 - Video player powered by mpv-android.
+- Inbuilt Anime4K support in the video player.
+- Music section to stream anime OP/ED songs with an inbuilt video and audio music player (supporting background playback and media notifications).
 - Internal and external subtitle and audio tracks.
 - Track anime progress with MyAnimeList, AniList, Kitsu, Shikimori, Simkl, Bangumi, and Hikka.
 - Local backups.

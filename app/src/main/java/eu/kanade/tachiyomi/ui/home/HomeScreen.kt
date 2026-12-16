@@ -71,6 +71,8 @@ object HomeScreen : Screen() {
     private val librarySearchEvent = Channel<String>()
     private val openTabEvent = Channel<Tab>()
     private val showBottomNavEvent = Channel<Boolean>()
+    var isBottomNavVisible by mutableStateOf(true)
+        private set
 
     @Suppress("ConstPropertyName")
     private const val TabFadeDuration = 200
@@ -119,10 +121,14 @@ object HomeScreen : Screen() {
                 LaunchedEffect(navigationSuiteState, tabletUi) {
                     if (tabletUi) {
                         showBottomNavBar = true
+                        isBottomNavVisible = false
                         navigationSuiteState.show()
+                    } else {
+                        isBottomNavVisible = showBottomNavBar
                     }
                     showBottomNavEvent.receiveAsFlow().collectLatest { show ->
                         showBottomNavBar = tabletUi || show
+                        isBottomNavVisible = !tabletUi && show
                         if (tabletUi || show) {
                             navigationSuiteState.show()
                         } else {

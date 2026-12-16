@@ -19,8 +19,8 @@ import java.util.concurrent.ConcurrentHashMap
 object HomeImageRequests {
     private val CardPosterSize = Size(400, 600)
     private val ContinueThumbSize = Size(560, 315)
-    private val HeroPosterPhoneSize = Size(1080, 1440)
-    private val HeroPosterWideSize = Size(1400, 1400)
+    private val HeroPosterPhoneSize = Size.ORIGINAL
+    private val HeroPosterWideSize = Size.ORIGINAL
     private val TitleLogoSize = Size(680, 260)
 
     fun posterCard(context: Context, url: String?): ImageRequest {

@@ -29,8 +29,8 @@ android {
     defaultConfig {
         applicationId = "com.shushi.app"
 
-        versionCode = 170
-        versionName = "1.7.0"
+        versionCode = 180
+        versionName = "1.8.0"
 
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
         // AM -->

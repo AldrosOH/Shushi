@@ -537,44 +537,48 @@ class HomeFeedViewModel(
         if (candidates.isEmpty()) return
 
         viewModelScope.launch {
-            val resolved = anilistRepository.getBatchHeroMediaAssets(
+            val prefetchedLogos = ConcurrentHashMap.newKeySet<String>()
+            val prefetchedPosters = ConcurrentHashMap.newKeySet<String>()
+            val isFirstSlideIds = candidates.take(3).map { it.id }.toSet()
+
+            anilistRepository.streamHeroMediaAssets(
                 animes = candidates,
                 forceRefresh = forceRefresh,
-            )
-            val logoMap = buildMap {
-                resolved.forEach { (id, assets) ->
-                    assets.logoUrl?.takeIf { it.isNotBlank() }?.let { put(id, it) }
-                }
-            }
-            val posterMap = buildMap {
-                resolved.forEach { (id, assets) ->
-                    assets.posterUrl?.takeIf { it.isNotBlank() }?.let { put(id, it) }
-                }
-            }
-            val backdropMap = buildMap {
-                resolved.forEach { (id, assets) ->
-                    assets.backdropUrl?.takeIf { it.isNotBlank() }?.let { put(id, it) }
-                }
-            }
-            val heroPosterUrls = posterMap.values.distinct().take(3)
-            val heroLogoUrls = logoMap.values.distinct().take(3)
-            if (heroPosterUrls.isNotEmpty()) {
-                imagePrefetcher.prefetchHeroPosters(heroPosterUrls)
-            }
-            if (heroLogoUrls.isNotEmpty()) {
-                imagePrefetcher.prefetchUrls(heroLogoUrls)
-            }
-            if (logoMap.isNotEmpty() || posterMap.isNotEmpty() || backdropMap.isNotEmpty()) {
-                feedState.update {
-                    it.copy(
-                        heroLogos = it.heroLogos + logoMap,
-                        heroPosters = it.heroPosters + posterMap,
-                        heroBackdrops = it.heroBackdrops + backdropMap,
-                    )
+            ) { id, assets ->
+                val logo = assets.logoUrl?.takeIf { it.isNotBlank() }
+                val poster = assets.posterUrl?.takeIf { it.isNotBlank() }
+                val backdrop = assets.backdropUrl?.takeIf { it.isNotBlank() }
+
+                if (logo != null || poster != null || backdrop != null) {
+                    if (id in isFirstSlideIds) {
+                        if (poster != null && prefetchedPosters.add(poster)) {
+                            imagePrefetcher.prefetchHeroPosters(listOf(poster))
+                        }
+                        if (logo != null && prefetchedLogos.add(logo)) {
+                            imagePrefetcher.prefetchUrls(listOf(logo))
+                        }
+                    }
+                    feedState.update { current ->
+                        current.copy(
+                            heroLogos = if (logo != null) current.heroLogos + (id to logo) else current.heroLogos,
+                            heroPosters = if (poster !=
+                                null
+                            ) {
+                                current.heroPosters + (id to poster)
+                            } else {
+                                current.heroPosters
+                            },
+                            heroBackdrops = if (backdrop != null) {
+                                current.heroBackdrops + (id to backdrop)
+                            } else {
+                                current.heroBackdrops
+                            },
+                        )
+                    }
                 }
             }
 
-            // Silently pre-warm Taizen title logo URLs (without bitmap decoding) so Detail opens fast
+            // Silently pre-warm Taizen title logo URLs so Detail opens fast without delaying hero slides
             val warmIds = (feed.specialForYou + feed.trending + feed.popular)
                 .map { it.id }
                 .distinct()

@@ -287,14 +287,19 @@ internal fun SeamlessHeroArtwork(
     topVignetteAlpha: Float = 0.22f,
     fadeStartFraction: Float = 0.34f,
     blurStartFraction: Float = 0.38f,
+    containerBackground: Color = HomeBackground,
+    onSuccess: (() -> Unit)? = null,
+    onError: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier = modifier.background(HomeBackground)) {
+    Box(modifier = modifier.background(containerBackground)) {
         AsyncImage(
             model = model,
             contentDescription = contentDescription,
             contentScale = ContentScale.Crop,
             alignment = alignment,
+            onSuccess = { onSuccess?.invoke() },
+            onError = { onError?.invoke() },
             modifier = Modifier.fillMaxSize(),
         )
 

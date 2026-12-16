@@ -21,6 +21,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import animiru.domain.player.model.Anime4kMode
 import animiru.domain.player.model.ArtType
 import animiru.domain.player.model.AudioChannels
 import animiru.domain.player.model.Decoder
@@ -70,6 +71,8 @@ fun PlayerSheets(
     // Decoders sheet
     decoder: Decoder,
     onUpdateDecoder: (Decoder) -> Unit,
+    anime4kMode: Anime4kMode = Anime4kMode.OFF,
+    onUpdateAnime4kMode: (Anime4kMode) -> Unit = {},
 
     // Speed sheet
     pitchCorrection: Boolean,
@@ -180,6 +183,8 @@ fun PlayerSheets(
                 audioChannels = audioChannels,
                 selectedDecoder = decoder,
                 onSelectDecoder = onUpdateDecoder,
+                anime4kMode = anime4kMode,
+                onSelectAnime4kMode = onUpdateAnime4kMode,
                 remainingTime = sleepTimerTimeRemaining,
                 onStartTimer = onStartSleepTimer,
                 onStatisticsPageChange = onStatisticsPageChange,

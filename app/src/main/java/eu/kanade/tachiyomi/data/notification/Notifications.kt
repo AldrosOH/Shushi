@@ -102,6 +102,12 @@ object Notifications {
     // <-- AM (CAST)
 
     /**
+     * Notification channel used for background anime theme music playback
+     */
+    const val CHANNEL_THEME_PLAYER = "theme_music_player_channel"
+    const val ID_THEME_PLAYER = -1703
+
+    /**
      * Notification channel and ids used for extension updates.
      */
     private const val GROUP_APK_UPDATES = "group_apk_updates"
@@ -216,6 +222,10 @@ object Notifications {
                     setName(context.stringResource(AMMR.strings.pref_cast_server))
                 },
                 // <-- AM (CAST)
+                buildNotificationChannel(CHANNEL_THEME_PLAYER, IMPORTANCE_LOW) {
+                    setName("Anime Music Player")
+                    setShowBadge(false)
+                },
                 buildNotificationChannel(CHANNEL_EXTENSIONS_UPDATE, IMPORTANCE_DEFAULT) {
                     setGroup(GROUP_APK_UPDATES)
                     setName(context.stringResource(MR.strings.channel_ext_updates))

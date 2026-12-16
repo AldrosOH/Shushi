@@ -1,5 +1,6 @@
 package animiru.domain.player.service
 
+import animiru.domain.player.model.Anime4kMode
 import animiru.domain.player.model.Debanding
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
@@ -16,6 +17,7 @@ class DecoderPreferences(
     val tryHWDecoding: Preference<Boolean> = preferenceStore.getBoolean("pref_try_hwdec", true)
     val gpuNext: Preference<Boolean> = preferenceStore.getBoolean("pref_gpu_next", false)
     val useYUV420P: Preference<Boolean> = preferenceStore.getBoolean("use_yuv420p", true)
+    val anime4kMode: Preference<Anime4kMode> = preferenceStore.getEnum("pref_anime4k_mode", Anime4kMode.OFF)
 
     val debanding: Preference<Debanding> = preferenceStore.getEnum("pref_video_debanding", Debanding.None)
     val debandIterations: Preference<Int> = preferenceStore.getInt("deband_iterations", 1)

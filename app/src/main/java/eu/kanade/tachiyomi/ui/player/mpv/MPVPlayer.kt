@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import androidx.media.AudioAttributesCompat
 import androidx.media.AudioFocusRequestCompat
 import androidx.media.AudioManagerCompat
+import animiru.domain.player.model.Anime4kMode
 import animiru.domain.player.model.Debanding
 import animiru.domain.player.model.VideoFilters
 import animiru.domain.player.service.AdvancedPlayerPreferences
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import logcat.LogPriority
 import logcat.logcat
+import java.io.File
 
 @AssistedInject
 class MPVPlayer(
@@ -62,6 +64,7 @@ class MPVPlayer(
     @Volatile
     var isExiting = false
     private var httpError: String? = null
+    private val shadersDir: File = context.filesDir.resolve("$MPV_DIR/shaders")
 
     private val _eventFlow = MutableSharedFlow<Event>(
         extraBufferCapacity = 16,
@@ -145,6 +148,12 @@ class MPVPlayer(
             Debanding.GPU -> mpv.setOptionString("deband", "yes")
         }
 
+        ensureAnime4kShadersExtracted(context)
+        val initialAnime4k = decoderPreferences.anime4kMode.get()
+        if (initialAnime4k != Anime4kMode.OFF) {
+            setSafeOptionString("glsl-shaders", buildAnime4kShaderList(initialAnime4k))
+        }
+
         advancedPreferences.playerStatisticsPage.get().let {
             if (it != 0) {
                 mpv.command("script-binding", "stats/display-stats-toggle")
@@ -178,6 +187,41 @@ class MPVPlayer(
             "user-data/aniyomi/show_seek_text" to MPV.mpvFormat.MPV_FORMAT_STRING,
         ).forEach { (name, format) ->
             mpv.observeProperty(name, format)
+        }
+    }
+
+    private fun ensureAnime4kShadersExtracted(context: Context) {
+        try {
+            if (!shadersDir.exists()) shadersDir.mkdirs()
+            val assetShaders = context.assets.list("shaders").orEmpty()
+            for (name in assetShaders) {
+                val outFile = File(shadersDir, name)
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    context.assets.open("shaders/$name").use { input ->
+                        outFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            logcat(TAG, LogPriority.ERROR) { "Failed to extract Anime4K shaders: ${e.message}" }
+        }
+    }
+
+    private fun buildAnime4kShaderList(mode: Anime4kMode): String {
+        if (mode == Anime4kMode.OFF) return ""
+        return mode.shaderFiles
+            .map { File(shadersDir, it).absolutePath }
+            .joinToString(":")
+    }
+
+    fun applyAnime4kMode(mode: Anime4kMode) {
+        if (isExiting) return
+        try {
+            mpv.setPropertyString("glsl-shaders", buildAnime4kShaderList(mode))
+        } catch (e: Exception) {
+            logcat(TAG, LogPriority.ERROR) { "Failed to apply Anime4K mode $mode: ${e.message}" }
         }
     }
 

@@ -42,6 +42,7 @@ class AnilistAnimeDetailScreen(
             onSelectTab = viewModel::selectTab,
             onSelectSeason = viewModel::selectSeason,
             onEpisodeVisible = viewModel::onEpisodeVisible,
+            onResolveMusicVideoUrl = viewModel::resolveSongVideoUrl,
             onClickContinueOrWatch = viewModel::onContinueOrWatchClicked,
             onToggleWatchlist = viewModel::toggleWatchlist,
             onToggleLike = viewModel::toggleLike,

@@ -83,6 +83,7 @@ androidComponents {
                     "rounded/forward_10",
                     // <-- AM
                     "rounded/more_vert",
+                    "rounded/music_note",
                     "rounded/refresh",
                     "rounded/share",
                     // AM -->

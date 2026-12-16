@@ -58,6 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import animiru.domain.player.model.Anime4kMode
 import animiru.domain.player.model.AudioChannels
 import animiru.domain.player.model.Decoder
 import eu.kanade.presentation.player.components.PlayerSheet
@@ -78,6 +79,8 @@ fun MoreSheet(
     audioChannels: AudioChannels,
     selectedDecoder: Decoder,
     onSelectDecoder: (Decoder) -> Unit,
+    anime4kMode: Anime4kMode = Anime4kMode.OFF,
+    onSelectAnime4kMode: (Anime4kMode) -> Unit = {},
     remainingTime: Int,
     onStartTimer: (Int) -> Unit,
     onStatisticsPageChange: (Int) -> Unit,
@@ -164,6 +167,24 @@ fun MoreSheet(
                     )
                 }
             }
+
+            Text(text = "Anime4K Upscaling")
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+            ) {
+                items(Anime4kMode.entries) { mode ->
+                    FilterChip(
+                        selected = mode == anime4kMode,
+                        onClick = { onSelectAnime4kMode(mode) },
+                        label = { Text(text = mode.title) },
+                    )
+                }
+            }
+            Text(
+                text = "Note: You may face latency or lag on low-end or unsupported devices.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             Text(stringResource(AYMR.strings.player_sheets_stats_page_title))
             LazyRow(

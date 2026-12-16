@@ -3,10 +3,7 @@ package eu.kanade.presentation.home
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.view.ViewGroup
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -46,6 +43,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,8 +57,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -69,7 +65,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,14 +93,14 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.request.crossfade
-import coil3.size.Precision
-import coil3.size.Scale
 import coil3.size.Size
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.music.AnimeThemePlaybackManager
 import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
 import eu.kanade.tachiyomi.data.track.anilist.AnilistRelationEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistTrailer
+import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.ui.home.AnilistDetailUiState
 import eu.kanade.tachiyomi.ui.home.DetailEpisodeUi
@@ -124,13 +119,11 @@ import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Info
+import mihon.icons.materialsymbols.rounded.MusicNote
 import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.rounded.Share
 import mihon.icons.materialsymbols.roundedfilled.Layers
-import mihon.icons.materialsymbols.roundedfilled.Pause
 import mihon.icons.materialsymbols.roundedfilled.PlayArrow
-import mihon.icons.materialsymbols.roundedfilled.VolumeOff
-import mihon.icons.materialsymbols.roundedfilled.VolumeUp
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.theme.SfProFontFamily
@@ -157,6 +150,7 @@ fun AnilistAnimeDetailPage(
     onSelectTab: (DetailTab) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onEpisodeVisible: (Int) -> Unit = {},
+    onResolveMusicVideoUrl: suspend (AnimeThemeSong) -> String? = { null },
     onClickContinueOrWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
     onToggleLike: () -> Unit,
@@ -170,7 +164,35 @@ fun AnilistAnimeDetailPage(
 ) {
     val anime = state.detail?.anime ?: state.rootAnime
     val trailer = state.detail?.trailer
+    val pageContext = LocalContext.current
     var isPlayingTrailer by remember(anime?.id) { mutableStateOf(false) }
+    val currentThemeSongs = state.themeSongs
+    val playbackManager = AnimeThemePlaybackManager
+    val activeManagerSong = playbackManager.currentSong?.takeIf {
+        anime != null && playbackManager.currentAnimeId == anime.id
+    }
+    val launchThemeSong: (AnimeThemeSong) -> Unit = { targetSong ->
+        val currentAnime = anime
+        if (currentAnime != null) {
+            playbackManager.playAnimeTrack(
+                context = pageContext,
+                animeId = currentAnime.id,
+                animeTitle = currentAnime.title,
+                fallbackArtworkUrl = currentAnime.coverImage ?: state.heroArtUrl,
+                songs = currentThemeSongs,
+                targetSong = targetSong,
+                resolveVideoUrl = onResolveMusicVideoUrl,
+            )
+        }
+    }
+
+    LaunchedEffect(playbackManager.playbackErrorMessage) {
+        val errorMsg = playbackManager.playbackErrorMessage
+        if (!errorMsg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(errorMsg)
+            playbackManager.clearError()
+        }
+    }
 
     Scaffold(
         containerColor = HomeBackground,
@@ -295,6 +317,7 @@ fun AnilistAnimeDetailPage(
                             KurosawDetailTabBar(
                                 selectedTab = state.selectedTab,
                                 episodeCount = state.airedEpisodeCount,
+                                musicCount = state.themeSongs.size,
                                 relationCount = state.detail?.relations?.size ?: 0,
                                 onSelectTab = onSelectTab,
                             )
@@ -399,6 +422,70 @@ fun AnilistAnimeDetailPage(
                                 }
                             }
 
+                            DetailTab.MUSIC -> {
+                                if (activeManagerSong != null) {
+                                    item(key = "music_animethemes_player") {
+                                        AnimeThemeInlinePlayerCard(
+                                            song = activeManagerSong,
+                                            fallbackArtworkUrl = anime?.coverImage ?: state.heroArtUrl,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        )
+                                    }
+                                }
+
+                                if (currentThemeSongs.isEmpty()) {
+                                    item(key = "music_empty") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(32.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (state.isLoading || state.isLoadingMusic) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(26.dp),
+                                                    color = Color.White,
+                                                    strokeWidth = 2.dp,
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = "No theme songs found.",
+                                                    color = HomeTextSecondary,
+                                                    fontSize = 14.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    item(key = "music_top_spacer") {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                    }
+                                    itemsIndexed(
+                                        items = currentThemeSongs,
+                                        key = { _, it -> "music_${it.label}_${it.title}" },
+                                    ) { index, song ->
+                                        val rowKey = "${song.label}_${song.title}"
+                                        val isCurrentTrack = anime != null &&
+                                            playbackManager.currentAnimeId == anime.id &&
+                                            playbackManager.currentSongKey == rowKey
+                                        val isBufferingTrack = isCurrentTrack && playbackManager.isBuffering
+                                        KurosawMusicRowCard(
+                                            trackNumber = index + 1,
+                                            song = song,
+                                            fallbackArtworkUrl = anime.coverImage,
+                                            isPlaying = isCurrentTrack && playbackManager.isPlaying,
+                                            isLoading = isBufferingTrack,
+                                            onClick = { launchThemeSong(song) },
+                                        )
+                                    }
+                                    item(key = "music_bottom_spacer") {
+                                        Spacer(modifier = Modifier.height(16.dp))
+                                    }
+                                }
+                            }
+
                             DetailTab.RELATIONS -> {
                                 val relations = state.detail?.relations.orEmpty()
                                 if (relations.isEmpty()) {
@@ -494,22 +581,28 @@ private fun KurosawDetailHeader(
     onToggleLike: () -> Unit,
 ) {
     val context = LocalContext.current
-    val heroHeight = if (isWide) 330.dp else 305.dp
+    val heroHeight = if (isWide) 340.dp else 250.dp
     val hasYoutubeTrailer = trailer != null && trailer.site.equals("youtube", ignoreCase = true)
-    val backdropUrl = state.heroArtUrl ?: anime.coverImage ?: anime.bannerImage
+    // Prefer full 16:9 HD backdrops (Taizen 4K/HD background, anipm backdrop, TVMaze background).
+    // While resolving the HD backdrop for the first time, hold black background instead of flashing fallback.
+    val backdropUrl = when {
+        !state.heroArtUrl.isNullOrBlank() -> state.heroArtUrl
+        state.isResolvingHeroArt -> null
+        else -> anime.bannerImage ?: anime.coverImage
+    }
     val backdropRequest = remember(backdropUrl, context) {
-        ImageRequest.Builder(context)
-            .data(backdropUrl)
-            .memoryCacheKey(backdropUrl)
-            .diskCacheKey(backdropUrl)
-            .memoryCachePolicy(CachePolicy.ENABLED)
-            .diskCachePolicy(CachePolicy.ENABLED)
-            .size(Size(1600, 1600))
-            .scale(Scale.FILL)
-            .precision(Precision.INEXACT)
-            .allowHardware(true)
-            .crossfade(false)
-            .build()
+        backdropUrl?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .memoryCacheKey(url)
+                .diskCacheKey(url)
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .size(Size.ORIGINAL)
+                .allowHardware(true)
+                .crossfade(180)
+                .build()
+        }
     }
 
     val logoUrl = state.titleLogoUrl
@@ -549,11 +642,11 @@ private fun KurosawDetailHeader(
                 SeamlessHeroArtwork(
                     model = backdropRequest,
                     contentDescription = anime.title,
-                    alignment = BiasAlignment(0f, -0.50f),
-                    blurRadius = 26.dp,
-                    topVignetteAlpha = 0.28f,
-                    fadeStartFraction = 0.36f,
-                    blurStartFraction = 0.40f,
+                    alignment = BiasAlignment(0f, -0.22f),
+                    blurRadius = 14.dp,
+                    topVignetteAlpha = 0.24f,
+                    fadeStartFraction = 0.50f,
+                    blurStartFraction = 0.58f,
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -1110,6 +1203,8 @@ private fun YouTubeNativeTrailerWebView(
     }
 }
 
+private fun formatTrackDuration(durationMs: Long?): String? = formatThemeDuration(durationMs)
+
 private fun formatCountdownLabel(airingAtEpochSec: Long?): String {
     if (airingAtEpochSec == null) return "Soon"
     val nowSec = System.currentTimeMillis() / 1000L
@@ -1207,6 +1302,7 @@ private fun ChristmasPresentBoxBackground(modifier: Modifier = Modifier) {
 private fun KurosawDetailTabBar(
     selectedTab: DetailTab,
     episodeCount: Int,
+    musicCount: Int,
     relationCount: Int,
     onSelectTab: (DetailTab) -> Unit,
 ) {
@@ -1245,6 +1341,20 @@ private fun KurosawDetailTabBar(
                 label = stringResource(AMMR.strings.detail_tab_details),
                 count = null,
                 onClick = { onSelectTab(DetailTab.OVERVIEW) },
+            )
+            DetailTabHeaderItem(
+                selected = selectedTab == DetailTab.MUSIC,
+                icon = { tint ->
+                    Icon(
+                        imageVector = MaterialSymbols.RoundedFilled.PlayArrow,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(17.dp),
+                    )
+                },
+                label = "Music",
+                count = musicCount.takeIf { it > 0 },
+                onClick = { onSelectTab(DetailTab.MUSIC) },
             )
             DetailTabHeaderItem(
                 selected = selectedTab == DetailTab.RELATIONS,
@@ -1369,6 +1479,140 @@ internal fun EpisodesFilterControlsRow(
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun KurosawMusicRowCard(
+    trackNumber: Int,
+    song: AnimeThemeSong,
+    fallbackArtworkUrl: String?,
+    isPlaying: Boolean,
+    isLoading: Boolean,
+    onClick: () -> Unit,
+) {
+    val coverUrl = song.artworkUrl ?: fallbackArtworkUrl
+    val durationLabel = remember(song.durationMs) { formatTrackDuration(song.durationMs) }
+    val rowBg = if (isPlaying) Color(0xFF1A1E29) else Color.Transparent
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = rowBg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier.width(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    isLoading -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                    isPlaying -> {
+                        Icon(
+                            imageVector = MaterialSymbols.RoundedFilled.PlayArrow,
+                            contentDescription = "Playing",
+                            tint = Color(0xFF1ED760),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = trackNumber.toString(),
+                            color = HomeTextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF191C24))
+                    .border(
+                        width = 0.5.dp,
+                        color = Color.White.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(6.dp),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!coverUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = coverUrl,
+                        contentDescription = song.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = HomeTextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    color = if (isPlaying) Color(0xFF1ED760) else Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val subArtist = song.artist ?: song.albumName ?: song.label
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subArtist,
+                    color = HomeTextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                if (durationLabel != null) {
+                    Text(
+                        text = durationLabel,
+                        color = HomeTextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                val rightTag = listOfNotNull(song.label, song.episodeRange).joinToString(" · ")
+                Text(
+                    text = rightTag,
+                    color = Color(0xFF888D9C),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 110.dp),
+                )
+            }
         }
     }
 }

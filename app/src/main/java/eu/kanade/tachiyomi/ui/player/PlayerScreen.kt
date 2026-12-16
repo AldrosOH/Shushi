@@ -313,6 +313,7 @@ fun PlayerScreen(
                 val mpvDecoder by viewModel.propFlow<String>("hwdec-current").collectAsState()
                 val decoder by remember { derivedStateOf { getDecoderFromValue(mpvDecoder ?: "auto") } }
                 val audioChannels by audioPreferences.audioChannels.collectAsState()
+                val anime4kMode by decoderPreferences.anime4kMode.collectAsState()
                 val pitchCorrection by audioPreferences.enablePitchCorrection.collectAsState()
                 val mpvAudioPitchCorrection by viewModel.propFlow<Boolean>("audio-pitch-correction").collectAsState()
 
@@ -343,6 +344,8 @@ fun PlayerScreen(
                     onSeekToChapter = viewModel::selectChapter,
                     decoder = decoder,
                     onUpdateDecoder = { viewModel.setPropertyString("hwdec", it.value) },
+                    anime4kMode = anime4kMode,
+                    onUpdateAnime4kMode = viewModel::updateAnime4kMode,
                     pitchCorrection = pitchCorrection || mpvAudioPitchCorrection == true,
                     onPitchCorrectionChange = {
                         audioPreferences.enablePitchCorrection.set(it)

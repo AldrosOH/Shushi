@@ -13,16 +13,21 @@ import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactoryKey
 import eu.kanade.tachiyomi.data.coil.AnilistImagePrefetcher
 import eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
 import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
+import eu.kanade.tachiyomi.data.track.anilist.AnilistRelationEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
+import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
 import eu.kanade.tachiyomi.data.track.anilist.getAiredEpisodes
 import eu.kanade.tachiyomi.data.track.anilist.isPlaceholderEpisodeTitle
+import eu.kanade.tachiyomi.data.track.anilist.isSequelSeasonTitle
 import eu.kanade.tachiyomi.ui.profile.LikedAnimeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
@@ -46,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap
 enum class DetailTab {
     OVERVIEW,
     EPISODES,
+    MUSIC,
     RELATIONS,
 }
 
@@ -67,6 +74,7 @@ data class AnilistDetailUiState(
     val detail: AnilistMediaDetail? = null,
     val titleLogoUrl: String? = null,
     val heroArtUrl: String? = null,
+    val isResolvingHeroArt: Boolean = false,
     val seasons: List<AnilistSeasonEntry> = emptyList(),
     val selectedSeasonIndex: Int = 0,
     val selectedTab: DetailTab = DetailTab.EPISODES,
@@ -77,6 +85,8 @@ data class AnilistDetailUiState(
     val hasWatchProgress: Boolean = false,
     val isLoading: Boolean = true,
     val isLoadingSeasonEpisodes: Boolean = false,
+    val themeSongs: List<AnimeThemeSong> = emptyList(),
+    val isLoadingMusic: Boolean = false,
     val error: String? = null,
     val watchlist: List<LibraryAnime> = emptyList(),
     val watchlistNormalizedTitles: Set<String> = emptySet(),
@@ -132,6 +142,7 @@ class AnilistDetailViewModel(
             rootAnime = initialAnime,
             titleLogoUrl = anilistRepository.peekCachedTitleLogo(anilistId),
             heroArtUrl = anilistRepository.peekCachedHeroArtUrl(anilistId),
+            isResolvingHeroArt = anilistRepository.peekCachedHeroArtUrl(anilistId) == null,
             isLoading = true,
         ),
     )
@@ -205,6 +216,7 @@ class AnilistDetailViewModel(
             detail = loadBundle.detail,
             titleLogoUrl = loadBundle.titleLogoUrl,
             heroArtUrl = loadBundle.heroArtUrl,
+            isResolvingHeroArt = loadBundle.isResolvingHeroArt,
             seasons = loadBundle.seasons,
             selectedSeasonIndex = loadBundle.selectedSeasonIndex,
             selectedTab = controls.selectedTab,
@@ -215,6 +227,8 @@ class AnilistDetailViewModel(
             hasWatchProgress = historyMatch != null,
             isLoading = loadBundle.isLoading,
             isLoadingSeasonEpisodes = loadBundle.isLoadingSeasonEpisodes,
+            themeSongs = loadBundle.themeSongs,
+            isLoadingMusic = loadBundle.isLoadingMusic,
             error = loadBundle.error,
             watchlist = watchlist,
             watchlistNormalizedTitles = watchlistKeys,
@@ -230,6 +244,7 @@ class AnilistDetailViewModel(
             rootAnime = initialAnime,
             titleLogoUrl = anilistRepository.peekCachedTitleLogo(anilistId),
             heroArtUrl = anilistRepository.peekCachedHeroArtUrl(anilistId),
+            isResolvingHeroArt = anilistRepository.peekCachedHeroArtUrl(anilistId) == null,
         ),
     )
 
@@ -245,32 +260,106 @@ class AnilistDetailViewModel(
         viewModelScope.launch {
             detailLoadState.update { it.copy(isLoading = it.detail == null, error = null) }
 
-            // Fetch logo independently so it renders immediately without waiting for detail/Kitsu/season hops
+            // Fetch exact-ID logo & 16:9 horizontal detail banner immediately in parallel
             val fastLogoJob = launch {
-                val url = anilistRepository.getAnimeTitleLogo(
-                    anilistId = anilistId,
-                    idMal = initialAnime?.idMal,
-                    forceRefresh = forceRefresh,
-                )
-                if (!url.isNullOrBlank()) {
-                    detailLoadState.update { current ->
-                        if (current.titleLogoUrl != url) current.copy(titleLogoUrl = url) else current
+                if (initialAnime != null) {
+                    val bannerDeferred = async {
+                        withTimeoutOrNull(2_200L) {
+                            anilistRepository.getDetailBannerUrl(
+                                anime = initialAnime,
+                                forceRefresh = forceRefresh,
+                            )
+                        }
                     }
-                    imagePrefetcher.prefetchUrls(listOf(url))
+                    val suppressInitial = isSequelSeasonTitle(
+                        initialAnime.englishTitle ?: initialAnime.title,
+                    )
+                    val logoUrl = if (!suppressInitial) {
+                        anilistRepository.getAnimeTitleLogo(
+                            anilistId = anilistId,
+                            idMal = initialAnime.idMal,
+                            anime = initialAnime,
+                            forceRefresh = forceRefresh,
+                        )
+                    } else {
+                        null
+                    }
+                    val bannerArtUrl = bannerDeferred.await()
+                    if (!logoUrl.isNullOrBlank()) imagePrefetcher.prefetchUrls(listOf(logoUrl))
+                    if (!bannerArtUrl.isNullOrBlank()) imagePrefetcher.prefetchUrls(listOf(bannerArtUrl))
+                    detailLoadState.update { current ->
+                        val suppressed = current.detail?.let(::shouldSuppressSeriesLogo) == true ||
+                            suppressInitial
+                        val nextLogo = if (!suppressed && !logoUrl.isNullOrBlank()) {
+                            logoUrl
+                        } else if (suppressed) {
+                            null
+                        } else {
+                            current.titleLogoUrl
+                        }
+                        val resolvedHero = bannerArtUrl
+                            ?: current.heroArtUrl
+                            ?: initialAnime.bannerImage
+                            ?: initialAnime.coverImage
+                        current.copy(
+                            titleLogoUrl = nextLogo,
+                            heroArtUrl = resolvedHero,
+                            isResolvingHeroArt = false,
+                        )
+                    }
+                } else {
+                    val url = anilistRepository.getAnimeTitleLogo(
+                        anilistId = anilistId,
+                        idMal = null,
+                        forceRefresh = forceRefresh,
+                    )
+                    if (!url.isNullOrBlank()) {
+                        imagePrefetcher.prefetchUrls(listOf(url))
+                        detailLoadState.update { current ->
+                            val suppressed = current.detail?.let(::shouldSuppressSeriesLogo) == true
+                            val nextLogo = if (!suppressed) url else null
+                            current.copy(titleLogoUrl = nextLogo)
+                        }
+                    }
                 }
             }
 
-            initialAnime?.let { target ->
-                launch {
-                    val heroAssets = anilistRepository.getBatchHeroMediaAssets(
-                        animes = listOf(target),
+            // Start episode metadata in parallel with AniList detail so opening/closing multiple anime never blocks thumbnails
+            val earlyEpisodesDeferred = initialAnime?.takeIf {
+                !(it.format == "MOVIE" && it.status != "NOT_YET_RELEASED")
+            }?.let { earlyAnime ->
+                async {
+                    anilistRepository.getSeasonEpisodesMetadata(
+                        anime = earlyAnime,
                         forceRefresh = forceRefresh,
-                    )[anilistId]
-                    val artUrl = heroAssets?.posterUrl ?: heroAssets?.backdropUrl
-                    if (!artUrl.isNullOrBlank()) {
-                        imagePrefetcher.prefetchUrls(listOf(artUrl))
-                        detailLoadState.update { current ->
-                            if (current.heroArtUrl == null) current.copy(heroArtUrl = artUrl) else current
+                        knownEpisodeCount = earlyAnime.episodes,
+                    )
+                }
+            }
+
+            // Start theme songs immediately when initialAnime already carries idMal so Music tab opens populated
+            val initialMalId = initialAnime?.idMal
+            val initialTitle = initialAnime?.title?.takeIf { it.isNotBlank() }
+            val musicStartedEarly = initialMalId != null && initialTitle != null
+            if (musicStartedEarly && initialTitle != null) {
+                detailLoadState.update { it.copy(isLoadingMusic = true) }
+                launch {
+                    val songs = anilistRepository.getAnimeThemeSongs(
+                        anilistId = anilistId,
+                        malId = initialMalId,
+                        animeTitle = initialTitle,
+                    )
+                    detailLoadState.update {
+                        it.copy(themeSongs = songs, isLoadingMusic = false)
+                    }
+                    if (songs.isNotEmpty()) {
+                        val initialBatch = songs.take(6)
+                        val enrichedHead = anilistRepository.enrichThemeSongsWithAlbumArt(initialBatch)
+                        val combined = enrichedHead + songs.drop(initialBatch.size)
+                        detailLoadState.update { it.copy(themeSongs = combined) }
+                        if (selectedTab.value == DetailTab.MUSIC && songs.size > initialBatch.size) {
+                            val fullEnriched = anilistRepository.enrichThemeSongsWithAlbumArt(combined)
+                            detailLoadState.update { it.copy(themeSongs = fullEnriched) }
                         }
                     }
                 }
@@ -292,29 +381,132 @@ class AnilistDetailViewModel(
                         )
                     }
                     val kitsuDeferred = async {
-                        anilistRepository.getSeasonEpisodesMetadata(
-                            anime = detail.anime,
-                            forceRefresh = forceRefresh,
-                            knownEpisodeCount = initialCount.takeIf { it > 0 } ?: detail.anime.episodes,
-                        )
+                        earlyEpisodesDeferred?.await()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: anilistRepository.getSeasonEpisodesMetadata(
+                                anime = detail.anime,
+                                forceRefresh = forceRefresh,
+                                knownEpisodeCount = initialCount.takeIf { it > 0 } ?: detail.anime.episodes,
+                            )
                     }
+                    val suppressLogo = shouldSuppressSeriesLogo(detail)
                     val seasonsDeferred = async {
                         anilistRepository.getSeasonChain(detail)
                     }
 
-                    if (initialAnime?.idMal == null && detail.anime.idMal != null) {
+                    detailLoadState.update {
+                        it.copy(
+                            isLoadingMusic = if (musicStartedEarly) it.isLoadingMusic else true,
+                            titleLogoUrl = if (suppressLogo) null else it.titleLogoUrl,
+                        )
+                    }
+                    if (!musicStartedEarly || (initialMalId == null && detail.anime.idMal != null)) {
                         launch {
-                            fastLogoJob.join()
-                            if (detailLoadState.value.titleLogoUrl == null) {
+                            val songs = anilistRepository.getAnimeThemeSongs(
+                                anilistId = detail.anime.id,
+                                malId = detail.anime.idMal,
+                                animeTitle = detail.anime.title,
+                            )
+                            detailLoadState.update {
+                                it.copy(themeSongs = songs, isLoadingMusic = false)
+                            }
+                            if (songs.isNotEmpty()) {
+                                val initialBatch = songs.take(6)
+                                val enrichedHead = anilistRepository.enrichThemeSongsWithAlbumArt(initialBatch)
+                                val combined = enrichedHead + songs.drop(initialBatch.size)
+                                detailLoadState.update { it.copy(themeSongs = combined) }
+                                if (selectedTab.value == DetailTab.MUSIC && songs.size > initialBatch.size) {
+                                    val fullEnriched = anilistRepository.enrichThemeSongsWithAlbumArt(combined)
+                                    detailLoadState.update { it.copy(themeSongs = fullEnriched) }
+                                }
+                            }
+                        }
+                    }
+
+                    launch {
+                        fastLogoJob.join()
+                        // Check if TV/ONA sequel shares parent IMDB/logo (e.g. Tokyo Revengers: Christmas Showdown)
+                        // while preserving standalone distinct series (e.g. Naruto -> Naruto: Shippuden).
+                        val prequels = detail.relations.filter { rel ->
+                            rel.relationType == "PREQUEL" &&
+                                rel.anime.format in setOf("TV", "TV_SHORT", "ONA")
+                        }
+                        var sequelSharesParentShow = false
+                        if (!suppressLogo && prequels.isNotEmpty() &&
+                            detail.anime.format in setOf("TV", "TV_SHORT", "ONA")
+                        ) {
+                            val currentImdb = anilistRepository.peekCachedImdbId(detail.anime.id) ?: run {
                                 anilistRepository.getAnimeTitleLogo(
                                     anilistId = detail.anime.id,
                                     idMal = detail.anime.idMal,
+                                    anime = detail.anime,
                                     forceRefresh = forceRefresh,
-                                )?.let { malLogo ->
-                                    imagePrefetcher.prefetchUrls(listOf(malLogo))
-                                    detailLoadState.update { it.copy(titleLogoUrl = malLogo) }
-                                }
+                                )
+                                anilistRepository.peekCachedImdbId(detail.anime.id)
                             }
+                            val prequelImdbs = coroutineScope {
+                                prequels.map { pre ->
+                                    async {
+                                        anilistRepository.peekCachedImdbId(pre.anime.id) ?: run {
+                                            anilistRepository.getAnimeTitleLogo(
+                                                anilistId = pre.anime.id,
+                                                idMal = pre.anime.idMal,
+                                                anime = pre.anime,
+                                            )
+                                            anilistRepository.peekCachedImdbId(pre.anime.id)
+                                        }
+                                    }
+                                }.awaitAll().filterNotNull()
+                            }
+                            sequelSharesParentShow = currentImdb != null && currentImdb in prequelImdbs
+                            if (sequelSharesParentShow) {
+                                detailLoadState.update { it.copy(titleLogoUrl = null) }
+                            }
+                        }
+
+                        val needsLogo = !suppressLogo &&
+                            !sequelSharesParentShow &&
+                            detailLoadState.value.titleLogoUrl == null
+                        val needsBanner = detailLoadState.value.heroArtUrl == null
+                        if (needsLogo || needsBanner) {
+                            val resolvedBanner = if (needsBanner) {
+                                anilistRepository.getDetailBannerUrl(
+                                    anime = detail.anime,
+                                    forceRefresh = forceRefresh,
+                                )
+                            } else {
+                                null
+                            }
+                            val resolvedLogo = if (needsLogo) {
+                                anilistRepository.getAnimeTitleLogo(
+                                    anilistId = detail.anime.id,
+                                    idMal = detail.anime.idMal,
+                                    anime = detail.anime,
+                                    forceRefresh = forceRefresh,
+                                )
+                            } else {
+                                null
+                            }
+                            if (resolvedLogo != null) imagePrefetcher.prefetchUrls(listOf(resolvedLogo))
+                            if (resolvedBanner != null) imagePrefetcher.prefetchUrls(listOf(resolvedBanner))
+                            detailLoadState.update { current ->
+                                val stillSuppressed = shouldSuppressSeriesLogo(detail)
+                                val updatedLogo = if (!stillSuppressed) {
+                                    current.titleLogoUrl ?: resolvedLogo
+                                } else {
+                                    null
+                                }
+                                current.copy(
+                                    titleLogoUrl = updatedLogo,
+                                    heroArtUrl = current.heroArtUrl
+                                        ?: resolvedBanner
+                                        ?: detail.anime.bannerImage
+                                        ?: detail.anime.coverImage,
+                                    isResolvingHeroArt = false,
+                                )
+                            }
+                        } else if (detailLoadState.value.isResolvingHeroArt) {
+                            detailLoadState.update { it.copy(isResolvingHeroArt = false) }
                         }
                     }
 
@@ -353,14 +545,6 @@ class AnilistDetailViewModel(
                             isLoadingSeasonEpisodes = true,
                             error = null,
                         )
-                    }
-
-                    // Silently pre-warm related anime logo URLs for fast detail navigation
-                    val relIds = detail.relations.map { it.anime.id }.distinct().take(12)
-                    if (relIds.isNotEmpty()) {
-                        launch {
-                            anilistRepository.prefetchBatchTitleLogos(relIds)
-                        }
                     }
 
                     // Publish accurate season list first without blocking on Taizen/Kitsu episode metadata
@@ -418,6 +602,7 @@ class AnilistDetailViewModel(
                     detailLoadState.update {
                         it.copy(
                             isLoading = false,
+                            isResolvingHeroArt = false,
                             isLoadingSeasonEpisodes = false,
                             error = error.message ?: "Failed to load anime details",
                         )
@@ -489,8 +674,36 @@ class AnilistDetailViewModel(
         }
     }
 
+    suspend fun resolveSongVideoUrl(song: AnimeThemeSong): String? {
+        val current = detailLoadState.value
+        val anime = current.detail?.anime ?: current.rootAnime
+        return anilistRepository.resolveThemeVideoUrl(
+            anilistId = anilistId,
+            malId = anime?.idMal,
+            animeTitle = anime?.title.orEmpty(),
+            song = song,
+        )
+    }
+
+    private fun shouldSuppressSeriesLogo(detail: AnilistMediaDetail): Boolean {
+        return shouldSuppressSeriesLogoForMedia(
+            format = detail.anime.format,
+            title = detail.anime.title,
+            relations = detail.relations,
+        )
+    }
+
     fun selectTab(tab: DetailTab) {
         selectedTab.value = tab
+        if (tab == DetailTab.MUSIC) {
+            val songs = detailLoadState.value.themeSongs
+            if (songs.any { it.artworkUrl.isNullOrBlank() || it.durationMs == null }) {
+                viewModelScope.launch {
+                    val enriched = anilistRepository.enrichThemeSongsWithAlbumArt(songs)
+                    detailLoadState.update { it.copy(themeSongs = enriched) }
+                }
+            }
+        }
     }
 
     fun selectSeason(index: Int) {
@@ -874,11 +1087,14 @@ class AnilistDetailViewModel(
         val detail: AnilistMediaDetail? = null,
         val titleLogoUrl: String? = null,
         val heroArtUrl: String? = null,
+        val isResolvingHeroArt: Boolean = false,
         val seasons: List<AnilistSeasonEntry> = emptyList(),
         val selectedSeasonIndex: Int = 0,
         val episodes: List<DetailEpisodeUi> = emptyList(),
         val isLoading: Boolean = false,
         val isLoadingSeasonEpisodes: Boolean = false,
+        val themeSongs: List<AnimeThemeSong> = emptyList(),
+        val isLoadingMusic: Boolean = false,
         val error: String? = null,
     )
 
@@ -923,4 +1139,19 @@ internal fun resolveEffectiveEpisodeCount(
     } else {
         resolved
     }.coerceAtLeast(0)
+}
+
+internal fun shouldSuppressSeriesLogoForMedia(
+    format: String?,
+    title: String,
+    relations: List<AnilistRelationEntry>,
+): Boolean {
+    if (isSequelSeasonTitle(title)) return true
+    if (format !in setOf("MOVIE", "SPECIAL", "OVA")) return false
+    val seriesFormats = setOf("TV", "TV_SHORT", "ONA")
+    val hasSeriesRelation = relations.any { rel ->
+        rel.relationType in setOf("PREQUEL", "SEQUEL", "PARENT") &&
+            rel.anime.format in seriesFormats
+    }
+    return hasSeriesRelation || title.contains(":")
 }

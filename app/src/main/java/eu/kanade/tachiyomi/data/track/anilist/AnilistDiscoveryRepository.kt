@@ -13,21 +13,26 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.dataOrElse
 import eu.kanade.tachiyomi.network.interceptor.rateLimit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import mihon.graphql.anilist.AniListDailyAiringQuery
 import mihon.graphql.anilist.AniListExploreCatalogQuery
@@ -276,11 +281,31 @@ data class AnilistTrailer(
 )
 
 @Immutable
+data class AnimeThemeSong(
+    val label: String,
+    val title: String,
+    val artist: String?,
+    val episodeRange: String?,
+    val searchQuery: String,
+    val videoUrl: String? = null,
+    val artworkUrl: String? = null,
+    val albumName: String? = null,
+    val durationMs: Long? = null,
+)
+
+@Immutable
+data class AnipmArtResult(
+    val logoUrl: String? = null,
+    val backdropUrl: String? = null,
+)
+
+@Immutable
 data class TaizenHeroAssets(
     val logoUrl: String? = null,
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
     val hasEnglishLogo: Boolean = false,
+    val nonEnglishLogoUrl: String? = null,
 )
 
 @Immutable
@@ -309,10 +334,22 @@ class AnilistDiscoveryRepository(
     private val json: Json,
 ) {
     private val publicClient = networkHelper.client.newBuilder()
-        .rateLimit(permits = 25, period = 1.minutes)
+        .rateLimit(permits = 75, period = 1.minutes)
         .build()
 
-    private val kitsuClient = networkHelper.client
+    private val metadataClient = networkHelper.client.newBuilder()
+        .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+        .dispatcher(
+            okhttp3.Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            },
+        )
+        .build()
+
+    private val kitsuClient = metadataClient
 
     private val graphQlClient by lazy {
         ApolloClient.Builder()
@@ -326,14 +363,29 @@ class AnilistDiscoveryRepository(
     private val cacheMutex = Mutex()
     private var feedCache: HomeAnilistFeed? = null
     private val detailCache = mutableMapOf<Int, AnilistMediaDetail>()
+    private val mediaDetailInFlight = ConcurrentHashMap<Int, CompletableDeferred<Result<AnilistMediaDetail>>>()
     private val kitsuEpisodesCache = ConcurrentHashMap<Int, List<KitsuEpisodeMeta>>()
     private val kitsuAnimeIdCache = ConcurrentHashMap<Int, String>()
     private val aniZipMappingCache = ConcurrentHashMap<Int, OptionalJsonObject>()
+    private val aniZipInFlight = ConcurrentHashMap<Int, CompletableDeferred<JsonObject?>>()
     private val seasonChainNodeCache =
         ConcurrentHashMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>()
     private val tvdbLogoCache = ConcurrentHashMap<Int, String>()
-    private val logoMissIds = ConcurrentHashMap.newKeySet<Int>()
+    private val anipmArtCache = ConcurrentHashMap<Int, AnipmArtResult>()
+    private val anipmInFlight = ConcurrentHashMap<Int, CompletableDeferred<AnipmArtResult?>>()
+    private val imdbIdCache = ConcurrentHashMap<Int, String>()
+    private val detailBannerCache = ConcurrentHashMap<Int, String>()
+    private val knownAnimeMetaCache = ConcurrentHashMap<Int, HomeAnilistAnime>()
+    private val jikanPosterCache = ConcurrentHashMap<Int, String>()
+    private val tvMazePosterCache = ConcurrentHashMap<Int, String>()
+    private val tvMazeBackdropCache = ConcurrentHashMap<Int, String>()
+    private val itunesTrackCache = ConcurrentHashMap<String, Triple<String?, String?, Long?>>()
+    private val animeThemesCache = ConcurrentHashMap<Int, List<AnimeThemeSong>>()
+    private val animeThemesInFlight = ConcurrentHashMap<Int, CompletableDeferred<List<AnimeThemeSong>>>()
+    private val logoMissUntil = ConcurrentHashMap<Int, Long>()
+    private val logoBatchInFlight = ConcurrentHashMap.newKeySet<Int>()
     private val taizenHeroAssetsCache = ConcurrentHashMap<Int, TaizenHeroAssets>()
+    private val taizenInFlight = ConcurrentHashMap<Int, CompletableDeferred<Pair<TaizenHeroAssets?, String?>>>()
     private val topSectionCache = ConcurrentHashMap<Pair<Boolean, HomeTopPeriod>, List<HomeAnilistAnime>>()
     private val topGenreCache = ConcurrentHashMap<Pair<HomeTopGenre, HomeGenreSource>, List<HomeAnilistAnime>>()
     private val canonicalMatchCache = ConcurrentHashMap<String, OptionalAnilistMatch>()
@@ -430,6 +482,7 @@ class AnilistDiscoveryRepository(
             }
 
             if (items.isNotEmpty()) {
+                rememberAnimeMetaList(items)
                 topSectionCache[cacheKey] = items
             }
             Result.success(items)
@@ -475,6 +528,7 @@ class AnilistDiscoveryRepository(
                 }
             }
             if (items.isNotEmpty()) {
+                rememberAnimeMetaList(items)
                 topGenreCache[cacheKey] = items
             }
             Result.success(items)
@@ -522,6 +576,7 @@ class AnilistDiscoveryRepository(
                 )
             } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
 
+            rememberAnimeMetaList(feed.trending + feed.specialForYou + feed.popular)
             cacheMutex.withLock {
                 feedCache = feed
             }
@@ -533,144 +588,58 @@ class AnilistDiscoveryRepository(
         }
     }
 
+    private fun rememberAnimeMeta(anime: HomeAnilistAnime?) {
+        if (anime != null) {
+            knownAnimeMetaCache[anime.id] = anime
+        }
+    }
+
+    private fun rememberAnimeMetaList(items: List<HomeAnilistAnime>) {
+        items.forEach { knownAnimeMetaCache[it.id] = it }
+    }
+
     fun peekCachedTitleLogo(anilistId: Int): String? {
-        return tvdbLogoCache[anilistId]
-            ?: taizenHeroAssetsCache[anilistId]?.takeIf { it.hasEnglishLogo }?.logoUrl
-            ?: taizenHeroAssetsCache[anilistId]?.logoUrl
+        val cachedTitle = knownAnimeMetaCache[anilistId]?.let { it.englishTitle ?: it.title }
+        if (cachedTitle != null && isSequelSeasonTitle(cachedTitle)) return null
+        return tvdbLogoCache[anilistId] ?: anipmArtCache[anilistId]?.logoUrl
     }
 
     fun peekCachedHeroArtUrl(anilistId: Int): String? {
-        return taizenHeroAssetsCache[anilistId]?.let { it.posterUrl ?: it.backdropUrl }
+        return detailBannerCache[anilistId]
+            ?: anipmArtCache[anilistId]?.backdropUrl?.takeUnless { it.contains("/api/anime/cover") }
+            ?: taizenHeroAssetsCache[anilistId]?.backdropUrl
+            ?: tvMazeBackdropCache[anilistId]
     }
 
-    /**
-     * Fetches English anime clearlogo:
-     * 1) Explicit `lang == "en"` logo from Taizen artwork (HDTVLOGO/HDMOVIELOGO/CLEARLOGO/MOVIELOGO),
-     * 2) TVDB (via AniZip TVDB mapping + TVDB public series artwork),
-     * 3) Taizen fallback logo if no explicit English logo was found.
-     */
-    suspend fun getAnimeTitleLogo(
-        anilistId: Int,
-        idMal: Int? = null,
-        forceRefresh: Boolean = false,
-    ): String? = withContext(Dispatchers.IO) {
-        if (!forceRefresh) {
-            tvdbLogoCache[anilistId]?.let { return@withContext it }
-            taizenHeroAssetsCache[anilistId]?.takeIf { it.hasEnglishLogo }?.logoUrl?.let {
-                return@withContext it
-            }
-            if (anilistId in logoMissIds) return@withContext null
-        }
+    fun peekCachedImdbId(anilistId: Int): String? = imdbIdCache[anilistId]
 
-        val (taizenAssets, imdbId) = fetchTaizenFallbackAssets(
-            anilistId = anilistId,
-            idMal = idMal,
-        )
-        val englishTaizenLogo = taizenAssets?.takeIf { it.hasEnglishLogo }?.logoUrl
-        val metahubLogo = if (englishTaizenLogo == null && imdbId != null) {
-            "https://images.metahub.space/logo/medium/$imdbId/img".takeIf { isImageUrlReachable(it) }
-        } else {
-            null
-        }
-        val resolvedLogo = englishTaizenLogo
-            ?: metahubLogo
-            ?: fetchTvdbEnglishLogo(
-                anilistId = anilistId,
-                idMal = idMal,
-                forceRefresh = forceRefresh,
-            )
-            ?: taizenAssets?.logoUrl
-
-        if (resolvedLogo != null) {
-            tvdbLogoCache[anilistId] = resolvedLogo
-            logoMissIds.remove(anilistId)
-        } else {
-            logoMissIds.add(anilistId)
-        }
-        resolvedLogo
+    private fun isLogoInMissCooldown(anilistId: Int): Boolean {
+        val until = logoMissUntil[anilistId] ?: return false
+        if (System.currentTimeMillis() < until) return true
+        logoMissUntil.remove(anilistId)
+        return false
     }
 
-    private suspend fun fetchAniZipMappingJson(
+    private suspend fun fetchTaizenSingleAssets(
         anilistId: Int,
         idMal: Int?,
-        forceRefresh: Boolean = false,
-    ): JsonObject? {
-        if (!forceRefresh) {
-            aniZipMappingCache[anilistId]?.let { return it.obj }
-        }
-        val headers = Headers.headersOf("Accept", "application/json")
-        suspend fun fetchUrl(url: String): JsonObject? {
-            return try {
-                val body = kitsuClient.newCall(GET(url, headers)).awaitSuccess().use { it.body.string() }
-                json.parseToJsonElement(body).takeIf { it !is JsonNull }?.jsonObject
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-        }
-        val root = fetchUrl("https://api.ani.zip/mappings?anilist_id=$anilistId")
-            ?: idMal?.let { fetchUrl("https://api.ani.zip/mappings?mal_id=$it") }
-        aniZipMappingCache[anilistId] = OptionalJsonObject(root)
-        return root
-    }
-
-    private suspend fun fetchTvdbEnglishLogo(
-        anilistId: Int,
-        idMal: Int?,
-        forceRefresh: Boolean,
-    ): String? {
-        val root = fetchAniZipMappingJson(anilistId, idMal, forceRefresh = forceRefresh) ?: return null
-        val images = root["images"]?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
-        val clearLogoFromMapping = images.mapNotNull { elem ->
-            val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
-            val coverType = obj["coverType"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
-            val url = obj["url"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim().orEmpty()
-            if (url.isBlank()) return@mapNotNull null
-            if (!coverType.equals("Clearlogo", ignoreCase = true)) return@mapNotNull null
-            val isTransparentLogo = url.contains("/clearlogo/", ignoreCase = true) ||
-                url.contains("/clearart/", ignoreCase = true) ||
-                (url.endsWith(".png", ignoreCase = true) && !url.contains("/icons/", ignoreCase = true))
-            url.takeIf { isTransparentLogo }
-        }.firstOrNull()
-        if (clearLogoFromMapping != null) return clearLogoFromMapping
-
-        val tvdbId = root["mappings"]?.takeIf { it !is JsonNull }?.jsonObject
-            ?.get("thetvdb_id")?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
-            ?: return null
-
-        return try {
-            val html = kitsuClient.newCall(GET("https://thetvdb.com/dereferrer/series/$tvdbId"))
-                .awaitSuccess()
-                .use { it.body.string() }
-            extractTvdbClearLogoFromHtml(html)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun extractTvdbClearLogoFromHtml(html: String): String? {
-        val clearLogoRegex = Regex(
-            """https://artworks\.thetvdb\.com/banners/[^"'<>\s]*/clearlogo/[^"'<>\s]*\.png""",
-            RegexOption.IGNORE_CASE,
-        )
-        clearLogoRegex.find(html)?.value?.let { return it }
-
-        val clearArtRegex = Regex(
-            """https://artworks\.thetvdb\.com/banners/[^"'<>\s]*/clearart/[^"'<>\s]*\.png""",
-            RegexOption.IGNORE_CASE,
-        )
-        return clearArtRegex.find(html)?.value
-    }
-
-    private suspend fun fetchTaizenFallbackAssets(
-        anilistId: Int,
-        idMal: Int?,
+        isMovie: Boolean = false,
     ): Pair<TaizenHeroAssets?, String?> {
+        taizenHeroAssetsCache[anilistId]?.let { cached ->
+            return cached to imdbIdCache[anilistId]
+        }
+        var isLeader = false
+        val deferred = synchronized(taizenInFlight) {
+            taizenInFlight.getOrPut(anilistId) {
+                isLeader = true
+                CompletableDeferred()
+            }
+        }
+        if (!isLeader) {
+            return deferred.await()
+        }
         return try {
-            val selection = "{ logo externalIds { imdb } artwork { url type lang likes } }"
+            val selection = "{ logo art externalIds { imdb } artwork { url type lang likes } }"
             val query = if (idMal != null) {
                 "query { byId: anime(id: $anilistId) $selection byMal: anime(idMal: $idMal) $selection }"
             } else {
@@ -681,22 +650,699 @@ class AnilistDiscoveryRepository(
                 url = "https://taizen.moe/api/graphql",
                 body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
             )
-            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val bodyStr = metadataClient.newCall(request).awaitSuccess().use { it.body.string() }
             val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
                 ?.takeIf { it !is JsonNull }
                 ?.jsonObject
             val byIdObj = dataObj?.get("byId")?.takeIf { it !is JsonNull }?.jsonObject
             val byMalObj = dataObj?.get("byMal")?.takeIf { it !is JsonNull }?.jsonObject
-            val assets = byIdObj?.let(::parseTaizenHeroAssets)?.takeIf { it.hasEnglishLogo }
-                ?: byMalObj?.let(::parseTaizenHeroAssets)?.takeIf { it.hasEnglishLogo }
-                ?: byIdObj?.let(::parseTaizenHeroAssets)?.takeIf { it.logoUrl != null }
-                ?: byMalObj?.let(::parseTaizenHeroAssets)
+            val parsedById = byIdObj?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+            val parsedByMal = byMalObj?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+            val assets = parsedById?.takeIf { it.hasEnglishLogo }
+                ?: parsedByMal?.takeIf { it.hasEnglishLogo }
+                ?: parsedById
+                ?: parsedByMal
             val imdb = extractImdbId(byIdObj) ?: extractImdbId(byMalObj)
-            assets to imdb
+            if (imdb != null) imdbIdCache[anilistId] = imdb
+            if (assets != null) {
+                taizenHeroAssetsCache.putIfAbsent(anilistId, assets)
+            }
+            val result = assets to imdb
+            deferred.complete(result)
+            result
+        } catch (e: CancellationException) {
+            taizenInFlight.remove(anilistId, deferred)
+            deferred.complete(null to null)
+            throw e
+        } catch (_: Exception) {
+            deferred.complete(null to null)
+            null to null
+        } finally {
+            taizenInFlight.remove(anilistId, deferred)
+        }
+    }
+
+    /**
+     * Fetches anime logo & horizontal backdrop from `anipm` (`/api/anime/art`), keeping TV vs
+     * movie type filtering strict and rejecting cover thumbnails as backdrops.
+     */
+    suspend fun fetchAnipmArt(
+        anilistId: Int,
+        idMal: Int? = null,
+        anime: HomeAnilistAnime? = null,
+        forceRefresh: Boolean = false,
+    ): AnipmArtResult? = withContext(Dispatchers.IO) {
+        if (anime != null) rememberAnimeMeta(anime)
+        if (!forceRefresh) {
+            anipmArtCache[anilistId]?.let { return@withContext it }
+        }
+
+        var isLeader = false
+        val deferred = synchronized(anipmInFlight) {
+            anipmInFlight.getOrPut(anilistId) {
+                isLeader = true
+                CompletableDeferred()
+            }
+        }
+        if (!isLeader) {
+            return@withContext deferred.await()
+        }
+
+        try {
+            val resolvedAnime = anime
+                ?: knownAnimeMetaCache[anilistId]
+                ?: cacheMutex.withLock { detailCache[anilistId]?.anime }
+                ?: seasonChainNodeCache[anilistId]?.first
+                ?: getMediaDetail(anilistId).getOrNull()?.anime
+            resolvedAnime?.let(::rememberAnimeMeta)
+            if (resolvedAnime == null) {
+                deferred.complete(null)
+                return@withContext null
+            }
+
+            val primaryEnglish = resolvedAnime.englishTitle?.trim()?.takeIf { it.isNotBlank() }
+            val fallbackTitle = resolvedAnime.title.trim().takeIf { it.isNotBlank() }
+            val sanitizedPrimary = (primaryEnglish ?: fallbackTitle)?.let(::sanitizeTitleForAnilistSearch)
+            val rawCandidates = listOfNotNull(
+                primaryEnglish,
+                sanitizedPrimary,
+                fallbackTitle,
+                fallbackTitle?.let(::sanitizeTitleForAnilistSearch),
+            ).filter { it.isNotBlank() }.distinct()
+
+            val yearStr = resolvedAnime.year?.toString()
+            val typeStr = when (resolvedAnime.format) {
+                "TV", "TV_SHORT", "ONA" -> "TV"
+                "MOVIE" -> "MOVIE"
+                "OVA" -> "OVA"
+                "SPECIAL" -> "SPECIAL"
+                else -> null
+            }
+
+            suspend fun queryArt(titleQuery: String, year: String? = null, type: String? = null): AnipmArtResult? {
+                return try {
+                    val encodedTitle = URLEncoder.encode(titleQuery, "UTF-8")
+                    val url = buildString {
+                        append("https://anipm.pk/api/anime/art?title=").append(encodedTitle)
+                        if (!year.isNullOrBlank()) append("&year=").append(URLEncoder.encode(year, "UTF-8"))
+                        if (!type.isNullOrBlank()) append("&type=").append(URLEncoder.encode(type, "UTF-8"))
+                        append("&v=5")
+                    }
+                    val body = metadataClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+                    parseAnipmArtJson(body)?.let { art ->
+                        art.copy(
+                            backdropUrl = art.backdropUrl?.takeUnless { it.contains("/api/anime/cover") },
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            var bestArt: AnipmArtResult? = null
+            val firstTitle = rawCandidates.firstOrNull()
+            if (firstTitle != null && (yearStr != null || typeStr != null)) {
+                val firstWithMeta = queryArt(firstTitle, yearStr, typeStr)
+                if (firstWithMeta != null && !firstWithMeta.logoUrl.isNullOrBlank()) {
+                    anipmArtCache[anilistId] = firstWithMeta
+                    deferred.complete(firstWithMeta)
+                    return@withContext firstWithMeta
+                }
+                if (firstWithMeta != null && !firstWithMeta.backdropUrl.isNullOrBlank()) {
+                    bestArt = firstWithMeta
+                }
+            }
+
+            // Keep `type` pinned on TMDB text search so TV series don't match Movie variants
+            for (candidate in rawCandidates) {
+                val res = queryArt(candidate, type = typeStr) ?: continue
+                bestArt = if (bestArt == null) {
+                    res
+                } else {
+                    AnipmArtResult(
+                        logoUrl = bestArt.logoUrl ?: res.logoUrl,
+                        backdropUrl = bestArt.backdropUrl ?: res.backdropUrl,
+                    )
+                }
+                if (!bestArt.logoUrl.isNullOrBlank()) break
+            }
+
+            if (bestArt != null) {
+                anipmArtCache[anilistId] = bestArt
+            }
+            deferred.complete(bestArt)
+            bestArt
+        } catch (e: CancellationException) {
+            anipmInFlight.remove(anilistId, deferred)
+            deferred.complete(null)
+            throw e
+        } catch (_: Exception) {
+            deferred.complete(null)
+            null
+        } finally {
+            anipmInFlight.remove(anilistId, deferred)
+        }
+    }
+
+    /**
+     * Resolves an English logo accurately across all anime:
+     * 1) Suppresses Season 2+ sequels whose title/format inherits a base Season 1 title logo.
+     * 2) Prefers exact AniList-ID Fanart/Taizen format-matched English clearlogos
+     *    (`HDTVLOGO`/`CLEARLOGO` for series vs `HDMOVIELOGO`/`MOVIELOGO` for movies) so TV series
+     *    like Naruto: Shippuden never accidentally match Movie logos.
+     * 3) Falls back to `anipm` (`/api/anime/art` with `type`) for shows without Fanart English art.
+     */
+    suspend fun getAnimeTitleLogo(
+        anilistId: Int,
+        idMal: Int? = null,
+        anime: HomeAnilistAnime? = null,
+        forceRefresh: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        if (anime != null) rememberAnimeMeta(anime)
+        val resolvedAnime = anime
+            ?: knownAnimeMetaCache[anilistId]
+            ?: cacheMutex.withLock { detailCache[anilistId]?.anime }
+            ?: seasonChainNodeCache[anilistId]?.first
+
+        val checkTitle = resolvedAnime?.englishTitle ?: resolvedAnime?.title
+        if (checkTitle != null && isSequelSeasonTitle(checkTitle)) {
+            return@withContext null
+        }
+
+        if (!forceRefresh) {
+            tvdbLogoCache[anilistId]?.let { return@withContext it }
+            if (isLogoInMissCooldown(anilistId)) return@withContext null
+        }
+
+        val isMovie = resolvedAnime?.format == "MOVIE"
+        val effectiveMal = idMal ?: resolvedAnime?.idMal
+        val (taizenAssets, _) = fetchTaizenSingleAssets(
+            anilistId = anilistId,
+            idMal = effectiveMal,
+            isMovie = isMovie,
+        )
+        val taizenLogo = taizenAssets?.takeIf { it.hasEnglishLogo }?.logoUrl
+        if (!taizenLogo.isNullOrBlank()) {
+            tvdbLogoCache[anilistId] = taizenLogo
+            logoMissUntil.remove(anilistId)
+            return@withContext taizenLogo
+        }
+
+        val art = fetchAnipmArt(
+            anilistId = anilistId,
+            idMal = effectiveMal,
+            anime = resolvedAnime,
+            forceRefresh = forceRefresh,
+        )
+        val logo = art?.logoUrl
+        if (!logo.isNullOrBlank()) {
+            tvdbLogoCache[anilistId] = logo
+            logoMissUntil.remove(anilistId)
+            return@withContext logo
+        }
+
+        logoMissUntil[anilistId] = System.currentTimeMillis() + LOGO_MISS_TTL_MS
+        null
+    }
+
+    /**
+     * Resolves a full-height 16:9 widescreen banner (`Taizen SHOW4KBACKGROUND/SHOWBACKGROUND`,
+     * `anipm /banners/`, or `TVMaze background`) before falling back to AniList's narrow 400px strip.
+     */
+    suspend fun getDetailBannerUrl(
+        anime: HomeAnilistAnime,
+        forceRefresh: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        rememberAnimeMeta(anime)
+        if (!forceRefresh) {
+            detailBannerCache[anime.id]?.let { return@withContext it }
+        }
+
+        val isMovie = anime.format == "MOVIE"
+        val (taizenAssets, anipmArt) = coroutineScope {
+            val tz = async {
+                if (!forceRefresh) {
+                    taizenHeroAssetsCache[anime.id]
+                } else {
+                    null
+                } ?: fetchTaizenSingleAssets(anime.id, anime.idMal, isMovie = isMovie).first
+            }
+            val ap = async {
+                fetchAnipmArt(
+                    anilistId = anime.id,
+                    idMal = anime.idMal,
+                    anime = anime,
+                    forceRefresh = forceRefresh,
+                )
+            }
+            tz.await() to ap.await()
+        }
+
+        val hdBanner = taizenAssets?.backdropUrl
+            ?: anipmArt?.backdropUrl
+            ?: tvMazeBackdropCache[anime.id]
+            ?: fetchTvMazeBackdrop(
+                anilistId = anime.id,
+                imdbId = imdbIdCache[anime.id],
+                searchTitles = anime.searchTitles(),
+            )
+        val finalBanner = hdBanner ?: anime.bannerImage
+        if (!finalBanner.isNullOrBlank()) {
+            detailBannerCache[anime.id] = finalBanner
+        }
+        finalBanner
+    }
+
+    private suspend fun fetchTvMazeBackdrop(
+        anilistId: Int,
+        imdbId: String?,
+        searchTitles: List<String>,
+    ): String? {
+        tvMazeBackdropCache[anilistId]?.let { return it }
+        fetchTvMazeAltAndMainPoster(anilistId, imdbId, searchTitles)
+        return tvMazeBackdropCache[anilistId]
+    }
+
+    private suspend fun fetchTvMazeAltAndMainPoster(
+        anilistId: Int,
+        imdbId: String?,
+        searchTitles: List<String>,
+    ): Pair<String?, String?> {
+        tvMazePosterCache[anilistId]?.let { return it to it }
+        suspend fun queryShowJson(url: String): JsonObject? {
+            return try {
+                val body = metadataClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+                json.parseToJsonElement(body).takeIf { it !is JsonNull }?.jsonObject
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        val byImdb = imdbId?.let { id ->
+            queryShowJson("https://api.tvmaze.com/lookup/shows?imdb=$id")
+        }
+        val showObj = byImdb ?: run {
+            val cleanQuery = searchTitles.firstOrNull { it.isNotBlank() }?.let { query ->
+                URLEncoder.encode(query, "UTF-8")
+            }
+            val searched = cleanQuery?.let { q ->
+                queryShowJson("https://api.tvmaze.com/singlesearch/shows?q=$q")
+            }
+            val type = searched?.get("type")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            val name = searched?.get("name")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+            val extImdb = searched?.get("externals")?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("imdb")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            val matchesImdb = imdbId != null && extImdb == imdbId
+            val matchesAnimeType = type.equals("Animation", ignoreCase = true) &&
+                searchTitles.any { t ->
+                    val n1 = normalizeAnimeTitle(t)
+                    val n2 = normalizeAnimeTitle(name)
+                    n1.isNotBlank() && n2.isNotBlank() && (n1 == n2 || n1.contains(n2) || n2.contains(n1))
+                }
+            searched?.takeIf { matchesImdb || matchesAnimeType }
+        }
+
+        val showId = showObj?.get("id")?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+        val mainOriginal = showObj?.get("image")?.takeIf { it !is JsonNull }?.jsonObject
+            ?.get("original")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+        val (bestAltOrHdPoster, bestBackdrop) = showId?.let { id ->
+            try {
+                val imgsBody = metadataClient.newCall(GET("https://api.tvmaze.com/shows/$id/images"))
+                    .awaitSuccess().use { it.body.string() }
+                parseTvMazeBestPosterUrl(imgsBody) to parseTvMazeBestBackdropUrl(imgsBody)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null to null
+            }
+        } ?: (null to null)
+
+        if (bestBackdrop != null) {
+            tvMazeBackdropCache[anilistId] = bestBackdrop
+        }
+        val chosen = bestAltOrHdPoster ?: mainOriginal
+        if (chosen != null) {
+            tvMazePosterCache[anilistId] = chosen
+        }
+        return bestAltOrHdPoster to mainOriginal
+    }
+
+    private suspend fun resolveFeaturedHdPoster(
+        anilistId: Int,
+        malId: Int?,
+        imdbId: String?,
+        taizenPosterUrl: String?,
+        searchTitles: List<String>,
+    ): String? {
+        val metahubLarge = imdbId?.let { "https://images.metahub.space/poster/large/$it/img" }
+        val (tvMazeAlt, tvMazeMain) = fetchTvMazeAltAndMainPoster(
+            anilistId = anilistId,
+            imdbId = imdbId,
+            searchTitles = searchTitles,
+        )
+        // Prefer 2K/4K TVMaze alt poster (main=false, >=900x1200) -> Taizen 1000x1426 alt TVPOSTER
+        // -> Anipm flagship 960x1440 alt portrait -> TVMaze main original (>=220KB) -> Metahub -> MAL
+        if (tvMazeAlt != null) {
+            return tvMazeAlt
+        }
+        if (!taizenPosterUrl.isNullOrBlank()) {
+            return taizenPosterUrl
+        }
+        ANIPM_FLAGSHIP_ALT_PORTRAITS[anilistId]?.let { portraitUrl ->
+            if (headContentLength(portraitUrl) != null) return portraitUrl
+        }
+        if (tvMazeMain != null) {
+            val sizeBytes = headContentLength(tvMazeMain) ?: 0L
+            if (sizeBytes >= 220_000L) {
+                return tvMazeMain
+            }
+        }
+        if (metahubLarge != null && headContentLength(metahubLarge) != null) return metahubLarge
+        if (malId != null) {
+            jikanPosterCache[malId]?.let { return it }
+            val fallback = fetchMalHtmlPosterUrl(malId) ?: fetchJikanPosterUrlFast(malId)
+            if (!fallback.isNullOrBlank()) {
+                jikanPosterCache[malId] = fallback
+                return fallback
+            }
+        }
+        return tvMazeMain
+    }
+
+    private suspend fun fetchJikanPosterUrlFast(malId: Int): String? {
+        jikanPosterCache[malId]?.let { return it }
+        return try {
+            val client = metadataClient.newBuilder()
+                .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+            val body = client.newCall(GET("https://api.jikan.moe/v4/anime/$malId"))
+                .awaitSuccess()
+                .use { it.body.string() }
+            val images = json.parseToJsonElement(body).jsonObject["data"]
+                ?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("images")?.takeIf { it !is JsonNull }?.jsonObject
+            val poster = images?.get("webp")?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("large_image_url")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                ?: images?.get("jpg")?.takeIf { it !is JsonNull }?.jsonObject
+                    ?.get("large_image_url")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            poster?.takeIf { it.isNotBlank() }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            null to null
+            null
+        }
+    }
+
+    private suspend fun fetchMalHtmlPosterUrl(malId: Int): String? {
+        return try {
+            val html = fetchMalDesktopHtml(malId) ?: return null
+            parseMalOgPosterUrl(html)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun fetchMalDesktopHtml(malId: Int): String? {
+        return try {
+            val headers = Headers.headersOf(
+                "User-Agent",
+                DESKTOP_CHROME_UA,
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language",
+                "en-US,en;q=0.9",
+            )
+            metadataClient.newCall(GET("https://myanimelist.net/anime/$malId", headers))
+                .awaitSuccess()
+                .use { it.body.string() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun queryAnimeThemesGraphQl(
+        anilistId: Int,
+        malId: Int?,
+        animeTitle: String,
+    ): List<AnimeThemeSong> {
+        suspend fun runGraphQl(queryBody: String): List<AnimeThemeSong> {
+            return try {
+                val payload = buildJsonObject { put("query", queryBody) }.toString()
+                val req = POST(
+                    url = "https://graphql.animethemes.moe",
+                    headers = Headers.headersOf("User-Agent", DESKTOP_CHROME_UA, "Accept", "application/json"),
+                    body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
+                )
+                val body = metadataClient.newCall(req).awaitSuccess().use { it.body.string() }
+                parseAnimeThemesGraphQlJson(body, animeTitle)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        val themeSelection = "{ slug animethemes { type sequence " +
+            "song { title { romaji native } performances { artist { name { main native } } } } " +
+            "animethemeentries { episodes version videos { nodes { link resolution mimetype nc size } } } } }"
+
+        val byAnilist = runGraphQl(
+            "{ findAnimeByExternalSite(site: ANILIST, id: [$anilistId]) $themeSelection }",
+        )
+        if (byAnilist.isNotEmpty()) return byAnilist
+
+        if (malId != null) {
+            val byMal = runGraphQl(
+                "{ findAnimeByExternalSite(site: MYANIMELIST, id: [$malId]) $themeSelection }",
+            )
+            if (byMal.isNotEmpty()) return byMal
+        }
+
+        val cleanTitle = sanitizeTitleForAnilistSearch(animeTitle)
+        if (cleanTitle.isNotBlank()) {
+            val escaped = cleanTitle.replace("\\", "\\\\").replace("\"", "\\\"")
+            val bySearch = runGraphQl(
+                "{ animePagination(first: 2, search: \"$escaped\") { data $themeSelection } }",
+            )
+            if (bySearch.isNotEmpty()) return bySearch
+        }
+
+        return emptyList()
+    }
+
+    suspend fun getAnimeThemeSongs(
+        anilistId: Int,
+        malId: Int?,
+        animeTitle: String,
+    ): List<AnimeThemeSong> = withContext(Dispatchers.IO) {
+        animeThemesCache[anilistId]?.let { return@withContext it }
+
+        var isLeader = false
+        val deferred = synchronized(animeThemesInFlight) {
+            animeThemesInFlight.getOrPut(anilistId) {
+                isLeader = true
+                CompletableDeferred()
+            }
+        }
+        if (!isLeader) {
+            return@withContext deferred.await()
+        }
+
+        return@withContext try {
+            // 1. Primary source: AnimeThemes GraphQL (provides OP/ED metadata + direct video links)
+            val songs = queryAnimeThemesGraphQl(
+                anilistId = anilistId,
+                malId = malId,
+                animeTitle = animeTitle,
+            ).toMutableList()
+
+            // 2. Track-list fallback when anime isn't indexed on AnimeThemes: MAL HTML -> Jikan
+            if (songs.isEmpty() && malId != null) {
+                fetchMalDesktopHtml(malId)?.let { html ->
+                    songs += parseMalThemeSongsFromHtml(html = html, animeTitle = animeTitle)
+                }
+            }
+            if (songs.isEmpty() && malId != null) {
+                try {
+                    val client = metadataClient.newBuilder()
+                        .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                        .callTimeout(2500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        .build()
+                    val body = client.newCall(GET("https://api.jikan.moe/v4/anime/$malId/themes"))
+                        .awaitSuccess()
+                        .use { it.body.string() }
+                    val data = json.parseToJsonElement(body).jsonObject["data"]
+                        ?.takeIf { it !is JsonNull }?.jsonObject
+                    val openings = data?.get("openings")?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+                    val endings = data?.get("endings")?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+                    openings.forEachIndexed { idx, elem ->
+                        val raw = elem.jsonPrimitive.content.trim()
+                        if (raw.isNotEmpty()) songs += parseJikanThemeLine("OP ${idx + 1}", raw, animeTitle)
+                    }
+                    endings.forEachIndexed { idx, elem ->
+                        val raw = elem.jsonPrimitive.content.trim()
+                        if (raw.isNotEmpty()) songs += parseJikanThemeLine("ED ${idx + 1}", raw, animeTitle)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
+            val deduped = songs.distinctBy { "${it.label}:${it.title}" }
+            if (deduped.isNotEmpty()) {
+                animeThemesCache[anilistId] = deduped
+            }
+            deferred.complete(deduped)
+            deduped
+        } catch (e: CancellationException) {
+            deferred.cancel(e)
+            throw e
+        } catch (e: Exception) {
+            deferred.complete(emptyList())
+            emptyList()
+        } finally {
+            animeThemesInFlight.remove(anilistId, deferred)
+        }
+    }
+
+    suspend fun resolveThemeVideoUrl(
+        anilistId: Int,
+        malId: Int?,
+        animeTitle: String,
+        song: AnimeThemeSong,
+    ): String? = withContext(Dispatchers.IO) {
+        song.videoUrl?.takeIf { it.isNotBlank() }?.let { return@withContext it }
+        val resolvedSongs = getAnimeThemeSongs(anilistId, malId, animeTitle)
+        val normTitle = normalizeAnimeTitle(song.title)
+        val match = resolvedSongs.firstOrNull {
+            !it.videoUrl.isNullOrBlank() &&
+                (normalizeAnimeTitle(it.title) == normTitle || it.label.equals(song.label, ignoreCase = true))
+        }
+        if (match != null) return@withContext match.videoUrl
+
+        // Final search by base title if initial lookup lacked videos
+        val baseTitle = sanitizeTitleForAnilistSearch(animeTitle)
+        if (baseTitle.isNotBlank()) {
+            val gSongs = queryAnimeThemesGraphQl(anilistId, malId, baseTitle)
+            val fallbackMatch = gSongs.firstOrNull {
+                !it.videoUrl.isNullOrBlank() &&
+                    (normalizeAnimeTitle(it.title) == normTitle || it.label.equals(song.label, ignoreCase = true))
+            }
+            if (fallbackMatch != null) return@withContext fallbackMatch.videoUrl
+        }
+        null
+    }
+
+    /**
+     * Enriches theme tracks with single/album cover art, album name, and track duration via iTunes Search API.
+     */
+    suspend fun enrichThemeSongsWithAlbumArt(
+        songs: List<AnimeThemeSong>,
+    ): List<AnimeThemeSong> = withContext(Dispatchers.IO) {
+        if (songs.isEmpty()) return@withContext songs
+        songs.chunked(4).flatMap { chunk ->
+            coroutineScope {
+                chunk.map { song ->
+                    async {
+                        if (!song.artworkUrl.isNullOrBlank() && song.durationMs != null) {
+                            return@async song
+                        }
+                        val artistPart = song.artist?.substringBefore(",")?.trim().orEmpty()
+                        val query = listOf(song.title, artistPart)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                            .trim()
+                        if (query.isBlank()) return@async song
+
+                        val cached = itunesTrackCache[query] ?: try {
+                            val encoded = URLEncoder.encode(query, "UTF-8")
+                            val url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=3"
+                            val body = metadataClient.newCall(GET(url)).awaitSuccess().use { it.body.string() }
+                            parseItunesTrackMetaJson(
+                                body = body,
+                                expectedTitle = song.title,
+                                expectedArtist = artistPart.takeIf { it.isNotBlank() },
+                            ).also { meta ->
+                                if (meta.first != null) itunesTrackCache[query] = meta
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            Triple(null, null, null)
+                        }
+
+                        song.copy(
+                            artworkUrl = song.artworkUrl ?: cached.first,
+                            albumName = song.albumName ?: cached.second,
+                            durationMs = song.durationMs ?: cached.third,
+                        )
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    private suspend fun fetchAniZipMappingJson(
+        anilistId: Int,
+        idMal: Int?,
+        forceRefresh: Boolean = false,
+    ): JsonObject? {
+        if (!forceRefresh) {
+            aniZipMappingCache[anilistId]?.let { return it.obj }
+        }
+        var isLeader = false
+        val deferred = synchronized(aniZipInFlight) {
+            aniZipInFlight.getOrPut(anilistId) {
+                isLeader = true
+                CompletableDeferred()
+            }
+        }
+        if (!isLeader) {
+            return deferred.await()
+        }
+
+        val headers = Headers.headersOf("Accept", "application/json")
+        suspend fun fetchUrl(url: String): JsonObject? {
+            return try {
+                val body = metadataClient.newCall(GET(url, headers)).awaitSuccess().use { it.body.string() }
+                json.parseToJsonElement(body).takeIf { it !is JsonNull }?.jsonObject
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            val root = fetchUrl("https://api.ani.zip/mappings?anilist_id=$anilistId")
+                ?: idMal?.let { fetchUrl("https://api.ani.zip/mappings?mal_id=$it") }
+            if (root != null) {
+                aniZipMappingCache[anilistId] = OptionalJsonObject(root)
+            }
+            deferred.complete(root)
+            root
+        } catch (e: CancellationException) {
+            deferred.cancel(e)
+            throw e
+        } catch (e: Exception) {
+            deferred.complete(null)
+            null
+        } finally {
+            aniZipInFlight.remove(anilistId, deferred)
         }
     }
 
@@ -704,219 +1350,221 @@ class AnilistDiscoveryRepository(
         val pending = anilistIds
             .distinct()
             .filter { id ->
-                peekCachedTitleLogo(id) == null && id !in logoMissIds
+                peekCachedTitleLogo(id) == null &&
+                    !isLogoInMissCooldown(id) &&
+                    logoBatchInFlight.add(id)
             }
         if (pending.isEmpty()) {
             return@withContext anilistIds.mapNotNull(::peekCachedTitleLogo).distinct()
         }
 
         val discovered = mutableListOf<String>()
-        val missingAfterTaizen = mutableListOf<Int>()
-
-        // Batch-query Taizen in a single GraphQL request per chunk (instant English logos without AniZip timeouts)
-        pending.chunked(25).forEach { chunk ->
-            val resolvedMap = fetchTaizenBatchLogos(chunk)
-            val metahubFallbackIds = mutableListOf<Pair<Int, String>>()
-            chunk.forEach { id ->
-                val pair = resolvedMap[id]
-                val assets = pair?.first
-                val imdb = pair?.second
-                val logo = assets?.logoUrl
-                if (assets != null && assets.hasEnglishLogo && logo != null) {
-                    tvdbLogoCache[id] = logo
-                    taizenHeroAssetsCache.putIfAbsent(id, assets)
-                    logoMissIds.remove(id)
-                    discovered += logo
-                } else if (imdb != null) {
-                    metahubFallbackIds += id to imdb
-                } else if (logo != null) {
-                    taizenHeroAssetsCache.putIfAbsent(id, assets)
-                    logoMissIds.remove(id)
-                    discovered += logo
-                } else {
-                    missingAfterTaizen += id
-                }
-            }
-            if (metahubFallbackIds.isNotEmpty()) {
-                coroutineScope {
-                    metahubFallbackIds.map { (id, imdb) ->
+        try {
+            pending.chunked(8).forEach { chunk ->
+                val chunkResults = coroutineScope {
+                    chunk.mapNotNull { id ->
+                        val meta = knownAnimeMetaCache[id]
+                            ?: cacheMutex.withLock { detailCache[id]?.anime }
+                            ?: seasonChainNodeCache[id]?.first
+                            ?: return@mapNotNull null
                         async {
-                            val candidate = "https://images.metahub.space/logo/medium/$imdb/img"
-                            if (isImageUrlReachable(candidate)) {
-                                tvdbLogoCache[id] = candidate
-                                logoMissIds.remove(id)
-                                discovered += candidate
-                            } else {
-                                val fallbackLogo = resolvedMap[id]?.first?.logoUrl
-                                if (fallbackLogo != null) {
-                                    discovered += fallbackLogo
-                                } else {
-                                    missingAfterTaizen += id
-                                }
-                            }
+                            id to fetchAnipmArt(anilistId = id, idMal = meta.idMal, anime = meta)
                         }
                     }.awaitAll()
                 }
-            }
-        }
-
-        // Only hit AniZip/TVDB for titles where Taizen had no logo at all
-        if (missingAfterTaizen.isNotEmpty()) {
-            coroutineScope {
-                missingAfterTaizen.take(12).chunked(4).flatMap { chunk ->
-                    chunk.map { id ->
-                        async {
-                            fetchTvdbEnglishLogo(
-                                anilistId = id,
-                                idMal = null,
-                                forceRefresh = false,
-                            )?.also { tvdbUrl ->
-                                tvdbLogoCache[id] = tvdbUrl
-                                logoMissIds.remove(id)
-                                discovered += tvdbUrl
-                            } ?: run {
-                                logoMissIds.add(id)
-                                null
-                            }
-                        }
-                    }.awaitAll()
+                chunkResults.forEach { (id, art) ->
+                    val logo = art?.logoUrl
+                    val cachedTitle = knownAnimeMetaCache[id]?.let { it.englishTitle ?: it.title }
+                    if (!logo.isNullOrBlank() && (cachedTitle == null || !isSequelSeasonTitle(cachedTitle))) {
+                        tvdbLogoCache[id] = logo
+                        logoMissUntil.remove(id)
+                        discovered += logo
+                    }
                 }
             }
+        } finally {
+            logoBatchInFlight.removeAll(pending.toSet())
         }
 
         (discovered + anilistIds.mapNotNull(::peekCachedTitleLogo)).distinct()
     }
 
-    private suspend fun fetchTaizenBatchLogos(
-        anilistIds: List<Int>,
-    ): Map<Int, Pair<TaizenHeroAssets, String?>> {
-        if (anilistIds.isEmpty()) return emptyMap()
-        return try {
-            val selection = "{ logo externalIds { imdb } artwork { url type lang likes } }"
-            val query = buildString {
-                append("query {")
-                anilistIds.forEachIndexed { idx, id ->
-                    append(" a$idx: anime(id: $id) $selection")
-                }
-                append(" }")
-            }
-            val payload = buildJsonObject { put("query", query) }.toString()
-            val request = POST(
-                url = "https://taizen.moe/api/graphql",
-                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
-            )
-            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
-            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
-                ?.takeIf { it !is JsonNull }
-                ?.jsonObject
-                ?: return emptyMap()
-            buildMap {
-                anilistIds.forEachIndexed { idx, id ->
-                    val obj = dataObj["a$idx"]?.takeIf { it !is JsonNull }?.jsonObject ?: return@forEachIndexed
-                    put(id, parseTaizenHeroAssets(obj) to extractImdbId(obj))
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            emptyMap()
-        }
-    }
-
     suspend fun getBatchHeroMediaAssets(
         animes: List<HomeAnilistAnime>,
         forceRefresh: Boolean = false,
+    ): Map<Int, TaizenHeroAssets> {
+        return streamHeroMediaAssets(
+            animes = animes,
+            forceRefresh = forceRefresh,
+            onResolved = { _, _ -> },
+        )
+    }
+
+    /**
+     * Resolves hero logos (format-matched Taizen `lang="en"` first, then `anipm`) and alt posters
+     * incrementally for featured slides while suppressing Season 2+ sequels that only have Season 1 logos.
+     */
+    suspend fun streamHeroMediaAssets(
+        animes: List<HomeAnilistAnime>,
+        forceRefresh: Boolean = false,
+        onResolved: suspend (Int, TaizenHeroAssets) -> Unit,
     ): Map<Int, TaizenHeroAssets> = withContext(Dispatchers.IO) {
         if (animes.isEmpty()) return@withContext emptyMap()
+        rememberAnimeMetaList(animes)
 
-        val result = linkedMapOf<Int, TaizenHeroAssets>()
+        val result = ConcurrentHashMap<Int, TaizenHeroAssets>()
         val missing = mutableListOf<HomeAnilistAnime>()
         animes.forEach { anime ->
             val cached = if (forceRefresh) null else taizenHeroAssetsCache[anime.id]
             if (cached != null) {
                 result[anime.id] = cached
+                onResolved(anime.id, cached)
             } else {
                 missing.add(anime)
             }
         }
         if (missing.isEmpty()) return@withContext result
 
-        val selection = "{ logo art artwork { url type lang likes } externalIds { imdb } }"
-        val rawNodes = try {
-            val query = buildString {
-                append("query { ")
-                missing.forEachIndexed { idx, anime ->
-                    append(
-                        "a",
-                    ).append(idx).append(": anime(id: ").append(anime.id).append(") ").append(selection).append(' ')
-                    anime.idMal?.let { malId ->
-                        append(
-                            "b",
-                        ).append(idx).append(": anime(idMal: ").append(malId).append(") ").append(selection).append(' ')
-                    }
-                }
-                append("}")
-            }
-            val payload = buildJsonObject { put("query", query) }.toString()
-            val request = POST(
-                url = "https://taizen.moe/api/graphql",
-                body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
-            )
-            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
-            val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
-                ?.takeIf { it !is JsonNull }
-                ?.jsonObject
-
-            missing.mapIndexed { idx, anime ->
-                val byIdObj = dataObj?.get("a$idx")?.takeIf { it !is JsonNull }?.jsonObject
-                val byMalObj = dataObj?.get("b$idx")?.takeIf { it !is JsonNull }?.jsonObject
-                Triple(anime.id, byIdObj, byMalObj)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            missing.map { Triple(it.id, null, null) }
-        }
-
-        val resolvedList = coroutineScope {
-            rawNodes.map { (id, byIdObj, byMalObj) ->
-                async {
-                    val primary = byIdObj?.let(::parseTaizenHeroAssets)
-                    val secondary = byMalObj?.let(::parseTaizenHeroAssets)
-                    val chosenLogoAsset = when {
-                        primary?.hasEnglishLogo == true -> primary
-                        secondary?.hasEnglishLogo == true -> secondary
-                        primary?.logoUrl != null -> primary
-                        else -> secondary
-                    }
-                    val baseLogo = chosenLogoAsset?.logoUrl
-                    val hasEnglishLogo = chosenLogoAsset?.hasEnglishLogo == true
-                    var posterUrl = primary?.posterUrl ?: secondary?.posterUrl
-                    if (posterUrl == null) {
-                        val imdb = extractImdbId(byIdObj) ?: extractImdbId(byMalObj)
-                        if (imdb != null) {
-                            val candidate = "https://images.metahub.space/poster/large/$imdb/img"
-                            if (isImageUrlReachable(candidate)) {
-                                posterUrl = candidate
+        coroutineScope {
+            val taizenBatchDeferred = async {
+                val selection = "{ logo art artwork { url type lang likes } externalIds { imdb } }"
+                try {
+                    val query = buildString {
+                        append("query { ")
+                        missing.forEachIndexed { idx, anime ->
+                            append(
+                                "a",
+                            ).append(
+                                idx,
+                            ).append(": anime(id: ").append(anime.id).append(") ").append(selection).append(' ')
+                            anime.idMal?.let { malId ->
+                                append(
+                                    "b",
+                                ).append(idx).append(": anime(idMal: ").append(malId).append(") ").append(selection)
+                                    .append(' ')
                             }
                         }
+                        append("}")
                     }
-                    val backdropUrl = primary?.backdropUrl ?: secondary?.backdropUrl
-                    val cachedTvdb = tvdbLogoCache[id]
-                    val assets = TaizenHeroAssets(
-                        logoUrl = cachedTvdb ?: baseLogo,
-                        posterUrl = posterUrl,
-                        backdropUrl = backdropUrl,
-                        hasEnglishLogo = cachedTvdb != null || hasEnglishLogo,
+                    val payload = buildJsonObject { put("query", query) }.toString()
+                    val request = POST(
+                        url = "https://taizen.moe/api/graphql",
+                        body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
                     )
-                    id to assets
+                    val bodyStr = metadataClient.newCall(request).awaitSuccess().body.string()
+                    val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
+                        ?.takeIf { it !is JsonNull }
+                        ?.jsonObject
+                    missing.associate { anime ->
+                        val idx = missing.indexOf(anime)
+                        val byIdObj = dataObj?.get("a$idx")?.takeIf { it !is JsonNull }?.jsonObject
+                        val byMalObj = dataObj?.get("b$idx")?.takeIf { it !is JsonNull }?.jsonObject
+                        anime.id to (byIdObj to byMalObj)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyMap()
+                }
+            }
+
+            val anipmArtDeferreds = missing.associate { anime ->
+                anime.id to async {
+                    fetchAnipmArt(
+                        anilistId = anime.id,
+                        idMal = anime.idMal,
+                        anime = anime,
+                        forceRefresh = forceRefresh,
+                    )
+                }
+            }
+
+            // 1. Emit fast partial slide update as soon as Taizen returns exact-ID TV/Movie logos & posters
+            launch {
+                val taizenMap = taizenBatchDeferred.await()
+                missing.forEach { anime ->
+                    val pair = taizenMap[anime.id] ?: return@forEach
+                    val isMovie = anime.format == "MOVIE"
+                    val primary = pair.first?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+                    val secondary = pair.second?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+                    extractImdbId(pair.first)?.let { imdbIdCache[anime.id] = it }
+                        ?: extractImdbId(pair.second)?.let { imdbIdCache[anime.id] = it }
+                    val suppressSequel = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
+                    val tzLogo = if (suppressSequel) {
+                        null
+                    } else {
+                        when {
+                            primary?.hasEnglishLogo == true -> primary.logoUrl
+                            secondary?.hasEnglishLogo == true -> secondary.logoUrl
+                            else -> null
+                        }
+                    }
+                    val tzPoster = primary?.posterUrl ?: secondary?.posterUrl
+                    val tzBackdrop = primary?.backdropUrl ?: secondary?.backdropUrl
+                    if (tzLogo != null) tvdbLogoCache[anime.id] = tzLogo
+                    if (tzLogo != null || tzPoster != null || tzBackdrop != null) {
+                        val partial = TaizenHeroAssets(
+                            logoUrl = tzLogo,
+                            posterUrl = tzPoster ?: ANIPM_FLAGSHIP_ALT_PORTRAITS[anime.id],
+                            backdropUrl = tzBackdrop,
+                            hasEnglishLogo = tzLogo != null,
+                        )
+                        result[anime.id] = partial
+                        onResolved(anime.id, partial)
+                    }
+                }
+            }
+
+            // 2. Finalize each slide with alt posters + exact-ID Taizen or anipm English logo
+            missing.map { anime ->
+                async {
+                    val isMovie = anime.format == "MOVIE"
+                    val (pair, art) = coroutineScope {
+                        val tz = async { taizenBatchDeferred.await()[anime.id] }
+                        val ap = async { anipmArtDeferreds[anime.id]?.await() }
+                        tz.await() to ap.await()
+                    }
+                    val primary = pair?.first?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+                    val secondary = pair?.second?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
+                    val imdb = extractImdbId(pair?.first) ?: extractImdbId(pair?.second)
+                    if (imdb != null) imdbIdCache[anime.id] = imdb
+
+                    val suppressSequel = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
+                    val taizenEnglishLogo = when {
+                        primary?.hasEnglishLogo == true -> primary.logoUrl
+                        secondary?.hasEnglishLogo == true -> secondary.logoUrl
+                        else -> null
+                    }
+                    val resolvedLogo = if (suppressSequel) {
+                        null
+                    } else {
+                        taizenEnglishLogo ?: art?.logoUrl
+                    }
+                    val taizenPoster = primary?.posterUrl ?: secondary?.posterUrl
+                    val taizenBackdrop = primary?.backdropUrl ?: secondary?.backdropUrl
+
+                    val hdPoster = resolveFeaturedHdPoster(
+                        anilistId = anime.id,
+                        malId = anime.idMal,
+                        imdbId = imdb,
+                        taizenPosterUrl = taizenPoster,
+                        searchTitles = anime.searchTitles(),
+                    )
+                    if (!resolvedLogo.isNullOrBlank()) {
+                        tvdbLogoCache[anime.id] = resolvedLogo
+                    }
+
+                    val finalAssets = TaizenHeroAssets(
+                        logoUrl = resolvedLogo,
+                        posterUrl = hdPoster,
+                        backdropUrl = taizenBackdrop ?: art?.backdropUrl,
+                        hasEnglishLogo = !resolvedLogo.isNullOrBlank(),
+                    )
+                    taizenHeroAssetsCache[anime.id] = finalAssets
+                    result[anime.id] = finalAssets
+                    onResolved(anime.id, finalAssets)
                 }
             }.awaitAll()
-        }
-
-        resolvedList.forEach { (id, assets) ->
-            taizenHeroAssetsCache[id] = assets
-            result[id] = assets
         }
         result
     }
@@ -930,18 +1578,24 @@ class AnilistDiscoveryRepository(
             ?.takeIf { it.isNotBlank() }
     }
 
-    private suspend fun isImageUrlReachable(url: String): Boolean {
+    private suspend fun headContentLength(url: String): Long? {
         return try {
             val req = Request.Builder().url(url).head().build()
-            kitsuClient.newCall(req).awaitSuccess().use { it.isSuccessful }
+            metadataClient.newCall(req).awaitSuccess().use { response ->
+                if (!response.isSuccessful) return@use null
+                response.header("Content-Length")?.toLongOrNull() ?: 0L
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            false
+            null
         }
     }
 
-    private fun parseTaizenHeroAssets(obj: JsonObject): TaizenHeroAssets {
+    private fun parseTaizenHeroAssets(
+        obj: JsonObject,
+        isMovie: Boolean = false,
+    ): TaizenHeroAssets {
         val logo = obj["logo"]
             ?.takeIf { it !is JsonNull }
             ?.jsonPrimitive?.content
@@ -990,40 +1644,40 @@ class AnilistDiscoveryRepository(
             .maxByOrNull { it.third.second }
             ?.first
 
-        val logoArtwork = artworks
-            .filter {
-                it.second in setOf("HDTVLOGO", "HDMOVIELOGO", "CLEARLOGO", "MOVIELOGO")
-            }
+        val preferredLogoTypes = if (isMovie) {
+            setOf("HDMOVIELOGO", "MOVIELOGO", "CLEARLOGO")
+        } else {
+            setOf("HDTVLOGO", "CLEARLOGO")
+        }
+        val logoCandidates = artworks
+            .filter { it.second in preferredLogoTypes }
             .sortedWith(
                 compareBy<Triple<String, String, Pair<String?, Int>>> {
-                    when {
-                        it.third.first.equals("en", ignoreCase = true) -> 0
-                        it.third.first == null || it.third.first == "00" -> 1
-                        else -> 2
+                    when (it.second) {
+                        "HDTVLOGO", "HDMOVIELOGO" -> 0
+                        else -> 1
                     }
-                }
-                    .thenBy {
-                        when (it.second) {
-                            "HDTVLOGO", "HDMOVIELOGO" -> 0
-                            else -> 1
-                        }
-                    }
-                    .thenByDescending { it.third.second },
+                }.thenByDescending { it.third.second },
             )
-            .firstOrNull()
 
-        val hasEnglishLogo = logoArtwork?.third?.first.equals("en", ignoreCase = true)
-        val resolvedLogo = logoArtwork?.first ?: logo
+        // Strictly accept only verified English clearlogos for display; keep non-English in
+        // nonEnglishLogoUrl solely to detect when Metahub falls back to a Japanese PNG.
+        val englishLogoArtwork = logoCandidates.firstOrNull {
+            it.third.first.equals("en", ignoreCase = true)
+        }
+        val nonEnglishLogoArtwork = logoCandidates.firstOrNull {
+            !it.third.first.equals("en", ignoreCase = true)
+        }
 
-        // Strictly use high-res portrait posters (1000x1426 Fanart poster) instead of landscape banners
         val posterUrl = verticalPoster
-        val backdropUrl = show4kBg ?: art ?: showBg
+        val backdropUrl = show4kBg ?: showBg ?: art
 
         return TaizenHeroAssets(
-            logoUrl = resolvedLogo,
+            logoUrl = englishLogoArtwork?.first,
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
-            hasEnglishLogo = hasEnglishLogo,
+            hasEnglishLogo = englishLogoArtwork != null,
+            nonEnglishLogoUrl = nonEnglishLogoArtwork?.first ?: logo,
         )
     }
 
@@ -1170,6 +1824,7 @@ class AnilistDiscoveryRepository(
                     ExploreCatalogPage(items = mapped, hasNextPage = hasNext)
                 } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
 
+                rememberAnimeMetaList(pageData.items)
                 return@withContext Result.success(pageData)
             }
 
@@ -1197,6 +1852,7 @@ class AnilistDiscoveryRepository(
                 ExploreCatalogPage(items = items, hasNextPage = hasNext)
             } ?: return@withContext Result.failure(IllegalStateException("Empty AniList response"))
 
+            rememberAnimeMetaList(pageData.items)
             Result.success(pageData)
         } catch (e: CancellationException) {
             throw e
@@ -1233,6 +1889,21 @@ class AnilistDiscoveryRepository(
             cacheMutex.withLock { detailCache[mediaId] }?.let { cached ->
                 return@withContext Result.success(cached)
             }
+        }
+
+        var isLeader = false
+        val deferred = synchronized(mediaDetailInFlight) {
+            mediaDetailInFlight.getOrPut(mediaId) {
+                isLeader = true
+                CompletableDeferred()
+            }
+        }
+        if (!isLeader) {
+            val awaited = deferred.await()
+            if (awaited.isSuccess || awaited.exceptionOrNull() !is CancellationException) {
+                return@withContext awaited
+            }
+            return@withContext getMediaDetail(mediaId, forceRefresh = forceRefresh)
         }
 
         try {
@@ -1300,16 +1971,31 @@ class AnilistDiscoveryRepository(
                     relations = parsedRelations,
                     recommendations = parsedRecs,
                 )
-            } ?: return@withContext Result.failure(IllegalStateException("Anime details unavailable"))
+            } ?: run {
+                val fail = Result.failure<AnilistMediaDetail>(IllegalStateException("Anime details unavailable"))
+                deferred.complete(fail)
+                return@withContext fail
+            }
 
+            rememberAnimeMeta(detail.anime)
+            rememberAnimeMetaList(detail.relations.map { it.anime } + detail.recommendations)
+            seasonChainNodeCache[mediaId] = Triple(detail.anime, detail.nextAiringEpisode, detail.relations)
             cacheMutex.withLock {
                 detailCache[mediaId] = detail
             }
-            Result.success(detail)
+            val success = Result.success(detail)
+            deferred.complete(success)
+            success
         } catch (e: CancellationException) {
+            mediaDetailInFlight.remove(mediaId, deferred)
+            deferred.complete(Result.failure(e))
             throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            val fail = Result.failure<AnilistMediaDetail>(e)
+            deferred.complete(fail)
+            fail
+        } finally {
+            mediaDetailInFlight.remove(mediaId, deferred)
         }
     }
 
@@ -1562,6 +2248,18 @@ class AnilistDiscoveryRepository(
     private companion object {
         const val KITSU_PAGE_LIMIT = 20
         const val MAX_KITSU_EPISODES = 2000
+        const val LOGO_MISS_TTL_MS = 90_000L
+        const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        val ANIPM_FLAGSHIP_ALT_PORTRAITS = mapOf(
+            21 to "https://anipm.pk/banners/onepiece-p.webp",
+            269 to "https://anipm.pk/banners/bleach-p.webp",
+            16498 to "https://anipm.pk/banners/aot-p.webp",
+            113415 to "https://anipm.pk/banners/jjk-p.webp",
+            135865 to "https://anipm.pk/banners/135865-p.webp",
+            187538 to "https://anipm.pk/banners/187538-p.webp",
+            196187 to "https://anipm.pk/banners/196187-p.webp",
+        )
     }
 
     private suspend fun resolveKitsuAnimeId(anime: HomeAnilistAnime): String? {
@@ -1633,8 +2331,13 @@ class AnilistDiscoveryRepository(
         val rootAnime = detail.anime
         val seriesFormats = setOf("TV", "TV_SHORT", "ONA")
         val isSeriesRoot = rootAnime.format in seriesFormats
+        val hasSeriesPrequel = detail.relations.any { rel ->
+            rel.relationType == MediaRelation.PREQUEL.rawValue &&
+                rel.anime.format in seriesFormats
+        }
 
-        if (!isSeriesRoot) {
+        // If user clicked a movie/OVA or a specific arc/sequel (has a TV prequel), show only its own episodes
+        if (!isSeriesRoot || hasSeriesPrequel) {
             val eps = resolveEpisodeCount(rootAnime, detail.nextAiringEpisode, detail.streamingEpisodes.size)
             return@withContext listOf(
                 AnilistSeasonEntry(
@@ -1816,6 +2519,7 @@ class AnilistDiscoveryRepository(
 
     private fun isValidSeriesSeason(candidate: HomeAnilistAnime, root: HomeAnilistAnime): Boolean {
         if (candidate.status == "NOT_YET_RELEASED") return false
+        if (isSeparateSequelSeries(candidate, root)) return false
         return when (root.format) {
             "ONA" -> {
                 candidate.format in setOf("ONA", "TV", "TV_SHORT") &&
@@ -1834,10 +2538,58 @@ class AnilistDiscoveryRepository(
         }
     }
 
+    /**
+     * Keeps separate named sequel series (e.g. Naruto -> Naruto: Shippuden -> Boruto,
+     * Dragon Ball -> Dragon Ball Z -> Dragon Ball Super) distinct instead of merging them into Season 1/2/3.
+     */
+    private fun isSeparateSequelSeries(candidate: HomeAnilistAnime, root: HomeAnilistAnime): Boolean {
+        val rootTitles = listOfNotNull(root.englishTitle, root.romajiTitle, root.title)
+            .map { it.lowercase().trim() }
+        val candTitles = listOfNotNull(candidate.englishTitle, candidate.romajiTitle, candidate.title)
+            .map { it.lowercase().trim() }
+
+        val rootPrefixes = rootTitles.map { t ->
+            t.substringBefore(":").substringBefore(" - ").trim()
+        }.filter { it.length >= 3 }
+
+        val sharesPrefix = candTitles.any { ct ->
+            rootPrefixes.any { rp -> ct.startsWith(rp) || ct.contains(rp) }
+        }
+        if (!sharesPrefix) return true
+
+        val isLongStandaloneRun = (candidate.episodes ?: 0) >= 60
+        val hasSeasonOrArcKeyword = candTitles.any { ct ->
+            ct.contains("season") ||
+                ct.contains("part ") ||
+                ct.contains("arc") ||
+                ct.contains("cour") ||
+                ct.contains("hen") ||
+                ct.contains("kanketsu")
+        }
+        if (isLongStandaloneRun && !hasSeasonOrArcKeyword) return true
+
+        val distinctSequelMarkers = listOf(
+            "shippuden",
+            "shippuuden",
+            "next generations",
+            "brotherhood",
+            "after story",
+        )
+        if (candTitles.any { ct -> distinctSequelMarkers.any { m -> ct.contains(m) } }) {
+            return true
+        }
+        return false
+    }
+
     private suspend fun fetchSeasonChainNode(
         mediaId: Int,
     ): Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>? {
         seasonChainNodeCache[mediaId]?.let { return it }
+        cacheMutex.withLock { detailCache[mediaId] }?.let { cached ->
+            val node = Triple(cached.anime, cached.nextAiringEpisode, cached.relations)
+            seasonChainNodeCache[mediaId] = node
+            return node
+        }
         return try {
             val response = graphQlClient.query(AniListSeasonChainQuery(id = mediaId)).execute()
             val nodeData = response.dataOrElse(
@@ -1948,4 +2700,417 @@ private fun cleanDescription(raw: String?): String {
         .replace("&#39;", "'")
         .replace(DESC_MULTI_NEWLINE_REGEX, "\n\n")
         .trim()
+}
+
+private val MAL_OP_DIV_REGEX = Regex("""class="theme-songs[^"]*opnening[^"]*">""")
+private val MAL_ED_DIV_REGEX = Regex("""class="theme-songs[^"]*ending[^"]*">""")
+private val MAL_TD_CELL_REGEX =
+    Regex("""<td\s+width="84%"[^>]*>(.*?)</td>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+private val MAL_TITLE_SPAN_REGEX =
+    Regex("""class="theme-song-title"[^>]*>(.*?)</span>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+private val MAL_ARTIST_SPAN_REGEX =
+    Regex(
+        """class="theme-song-artist"[^>]*>(.*?)</span>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+    )
+private val MAL_EP_SPAN_REGEX =
+    Regex(
+        """class="theme-song-episode"[^>]*>(.*?)</span>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+    )
+private val MAL_OG_IMAGE_REGEX = Regex("""property="og:image"\s+content="([^"]+)"""", RegexOption.IGNORE_CASE)
+private val HTML_DECIMAL_ENTITY_REGEX = Regex("""&#(\d+);""")
+private val HTML_HEX_ENTITY_REGEX = Regex("""&#x([0-9a-fA-F]+);""")
+
+internal fun decodeHtmlEntities(raw: String): String {
+    var s = raw
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+    s = HTML_DECIMAL_ENTITY_REGEX.replace(s) { m ->
+        m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+    }
+    s = HTML_HEX_ENTITY_REGEX.replace(s) { m ->
+        m.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: m.value
+    }
+    return s
+}
+
+internal fun parseMalOgPosterUrl(html: String): String? {
+    val raw = MAL_OG_IMAGE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim() ?: return null
+    if (!raw.contains("cdn.myanimelist.net/images/anime/", ignoreCase = true)) return null
+    return raw.replace(Regex("""(?<!l)\.(jpg|jpeg|webp)$""", RegexOption.IGNORE_CASE), "l.$1")
+}
+
+internal fun parseJikanThemeLine(prefix: String, raw: String, animeTitle: String): AnimeThemeSong {
+    val cleaned = raw.replace(Regex("^\\d+:\\s*"), "").trim()
+    val titleMatch = Regex("\"([^\"]+)\"").find(cleaned)
+    val rawTitle = titleMatch?.groupValues?.getOrNull(1)?.trim() ?: cleaned.substringBefore(" by ").trim()
+    val cleanTitle = rawTitle.replace(Regex("\\s*\\([^)]*\\)"), "").trim().ifEmpty { rawTitle }
+    val afterTitle = if (titleMatch != null) {
+        cleaned.substring(titleMatch.range.last + 1).trim()
+    } else {
+        cleaned.substringAfter(" by ", "").let { if (it.isNotEmpty()) "by $it" else "" }
+    }
+    val epMatch = Regex("\\((eps?[^)]+)\\)", RegexOption.IGNORE_CASE).find(afterTitle)
+    val epRange = epMatch?.groupValues?.getOrNull(1)?.trim()
+    val artist = afterTitle
+        .replace(Regex("\\((eps?[^)]+)\\)", RegexOption.IGNORE_CASE), "")
+        .removePrefix("by ")
+        .trim()
+        .takeIf { it.isNotBlank() }
+    val query = listOfNotNull(cleanTitle, artist, animeTitle).joinToString(" ")
+    return AnimeThemeSong(
+        label = prefix,
+        title = cleanTitle,
+        artist = artist,
+        episodeRange = epRange,
+        searchQuery = query,
+    )
+}
+
+internal fun parseMalThemeSongsFromHtml(html: String, animeTitle: String): List<AnimeThemeSong> {
+    if (html.isBlank()) return emptyList()
+    val opMatch = MAL_OP_DIV_REGEX.find(html)
+    val edMatch = MAL_ED_DIV_REGEX.find(html)
+
+    fun sectionRange(startMatch: MatchResult?, nextEnd: Int): String {
+        if (startMatch == null) return ""
+        val start = startMatch.range.first
+        val endBound = minOf(
+            nextEnd,
+            html.indexOf("detail-characters-list", start).takeIf { it > start } ?: html.length,
+            html.indexOf("<h2>", start + 1).takeIf { it > start } ?: html.length,
+        )
+        return if (endBound > start) html.substring(start, endBound) else ""
+    }
+
+    val opSection = sectionRange(opMatch, edMatch?.range?.first ?: html.length)
+    val edSection = sectionRange(edMatch, html.length)
+
+    fun extractFromSection(sectionHtml: String, kindPrefix: String): List<AnimeThemeSong> {
+        if (sectionHtml.isBlank()) return emptyList()
+        val cells = MAL_TD_CELL_REGEX.findAll(sectionHtml).toList()
+        val songs = mutableListOf<AnimeThemeSong>()
+        cells.forEach { cellMatch ->
+            val cellHtml = cellMatch.groupValues[1]
+            val label = "$kindPrefix ${songs.size + 1}"
+            val titleRaw = MAL_TITLE_SPAN_REGEX.find(cellHtml)?.groupValues?.getOrNull(1)
+            if (titleRaw != null) {
+                val decodedTitle = decodeHtmlEntities(titleRaw.replace(DESC_TAG_REGEX, ""))
+                    .trim()
+                    .trim('"')
+                val cleanTitle = decodedTitle.replace(Regex("""\s*\([^)]*\)"""), "").trim().ifEmpty { decodedTitle }
+                if (cleanTitle.isBlank()) return@forEach
+                val artistRaw = MAL_ARTIST_SPAN_REGEX.find(cellHtml)?.groupValues?.getOrNull(1).orEmpty()
+                val decodedArtist = decodeHtmlEntities(artistRaw.replace(DESC_TAG_REGEX, ""))
+                    .trim()
+                    .removePrefix("by ")
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+                val epRaw = MAL_EP_SPAN_REGEX.find(cellHtml)?.groupValues?.getOrNull(1).orEmpty()
+                val epRange = decodeHtmlEntities(epRaw.replace(DESC_TAG_REGEX, ""))
+                    .trim()
+                    .removePrefix("(")
+                    .removeSuffix(")")
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+                val query = listOfNotNull(cleanTitle, decodedArtist, animeTitle).joinToString(" ")
+                songs += AnimeThemeSong(
+                    label = label,
+                    title = cleanTitle,
+                    artist = decodedArtist,
+                    episodeRange = epRange,
+                    searchQuery = query,
+                )
+            } else {
+                val plain = decodeHtmlEntities(
+                    cellHtml.replace(Regex("""<input[^>]*>""", RegexOption.IGNORE_CASE), "")
+                        .replace(DESC_TAG_REGEX, " "),
+                ).replace(NORM_WHITESPACE_REGEX, " ").trim()
+                if (plain.isNotBlank() &&
+                    !plain.contains("No opening themes", ignoreCase = true) &&
+                    !plain.contains("No ending themes", ignoreCase = true)
+                ) {
+                    val parsed = parseJikanThemeLine(label, plain, animeTitle)
+                    if (parsed.title.isNotBlank()) {
+                        songs += parsed
+                    }
+                }
+            }
+        }
+        return songs
+    }
+
+    return extractFromSection(opSection, "OP") + extractFromSection(edSection, "ED")
+}
+
+private val REPO_LENIENT_JSON = Json { ignoreUnknownKeys = true }
+
+internal fun normalizeAnipmAssetUrl(raw: String?, baseUrl: String = "https://anipm.pk"): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    return when {
+        trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+        trimmed.startsWith("/") -> "${baseUrl.trimEnd('/')}$trimmed"
+        else -> "${baseUrl.trimEnd('/')}/$trimmed"
+    }
+}
+
+internal fun parseAnipmArtJson(body: String, baseUrl: String = "https://anipm.pk"): AnipmArtResult? {
+    if (body.isBlank()) return null
+    return try {
+        val obj = REPO_LENIENT_JSON.parseToJsonElement(body).takeIf { it !is JsonNull }?.jsonObject
+            ?: return null
+        val logo = normalizeAnipmAssetUrl(
+            obj["logo"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content,
+            baseUrl = baseUrl,
+        )
+        val backdrop = normalizeAnipmAssetUrl(
+            obj["backdrop"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content,
+            baseUrl = baseUrl,
+        )
+        if (logo == null && backdrop == null) null else AnipmArtResult(logoUrl = logo, backdropUrl = backdrop)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * Selects the sharpest vertical alt poster (`main == false`, portrait `height > width`, >= 900x1200)
+ * from TVMaze `/shows/{id}/images`, falling back to the sharpest portrait poster if no HD alt exists.
+ */
+internal fun parseTvMazeBestPosterUrl(body: String): String? {
+    if (body.isBlank()) return null
+    return try {
+        val arr = REPO_LENIENT_JSON.parseToJsonElement(body).jsonArray
+        data class PosterCandidate(
+            val id: Int,
+            val isMain: Boolean,
+            val width: Int,
+            val height: Int,
+            val url: String,
+        )
+        val candidates = arr.mapNotNull { elem ->
+            val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+            val type = obj["type"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            if (!type.equals("poster", ignoreCase = true)) return@mapNotNull null
+            val id = obj["id"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+            val isMain = obj["main"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.booleanOrNull ?: false
+            val orig = obj["resolutions"]?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("original")?.takeIf { it !is JsonNull }?.jsonObject
+                ?: return@mapNotNull null
+            val url = orig["url"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val w = orig["width"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+            val h = orig["height"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+            if (w > 0 && h > 0 && w >= h) return@mapNotNull null
+            PosterCandidate(id = id, isMain = isMain, width = w, height = h, url = url)
+        }
+        if (candidates.isEmpty()) return null
+
+        candidates
+            .filter { !it.isMain && it.width >= 900 && it.height >= 1200 }
+            .maxWithOrNull(compareBy<PosterCandidate> { it.width.toLong() * it.height.toLong() }.thenBy { it.id })
+            ?.url
+            ?: candidates
+                .filter { it.width >= 900 && it.height >= 1200 }
+                .maxWithOrNull(compareBy<PosterCandidate> { it.width.toLong() * it.height.toLong() }.thenBy { it.id })
+                ?.url
+            ?: candidates
+                .filter { !it.isMain && it.width >= 600 }
+                .maxWithOrNull(compareBy<PosterCandidate> { it.width.toLong() * it.height.toLong() }.thenBy { it.id })
+                ?.url
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * Parses OP/ED metadata and direct `.webm` video URLs from `https://graphql.animethemes.moe`.
+ */
+internal fun parseAnimeThemesGraphQlJson(body: String, animeTitle: String): List<AnimeThemeSong> {
+    if (body.isBlank()) return emptyList()
+    return try {
+        val dataObj = REPO_LENIENT_JSON.parseToJsonElement(body).jsonObject["data"]
+            ?.takeIf { it !is JsonNull }
+            ?.jsonObject
+            ?: return emptyList()
+
+        val animeList = dataObj["findAnimeByExternalSite"]?.takeIf { it !is JsonNull }?.jsonArray
+            ?: dataObj["animePagination"]?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("data")?.takeIf { it !is JsonNull }?.jsonArray
+            ?: return emptyList()
+
+        val firstAnime = animeList.firstOrNull()?.takeIf { it !is JsonNull }?.jsonObject ?: return emptyList()
+        val themes = firstAnime["animethemes"]?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+
+        data class VideoCandidate(
+            val isVideoMime: Boolean,
+            val isNoCredit: Boolean,
+            val resolution: Int,
+            val size: Long,
+            val link: String,
+        )
+
+        themes.mapNotNull { themeElem ->
+            val tObj = themeElem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+            val type = tObj["type"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.uppercase() ?: "OP"
+            val seq = tObj["sequence"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 1
+            val songObj = tObj["song"]?.takeIf { it !is JsonNull }?.jsonObject
+            val titleObj = songObj?.get("title")?.takeIf { it !is JsonNull }?.jsonObject
+            val title = titleObj?.get("romaji")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: titleObj?.get("native")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+
+            val artistNames = songObj?.get("performances")?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+                .mapNotNull { perfElem ->
+                    val nameObj = perfElem.takeIf { it !is JsonNull }?.jsonObject
+                        ?.get("artist")?.takeIf { it !is JsonNull }?.jsonObject
+                        ?.get("name")?.takeIf { it !is JsonNull }?.jsonObject
+                        ?: return@mapNotNull null
+                    nameObj["main"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: nameObj["native"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                }
+                .distinct()
+            val artist = artistNames.joinToString(", ").takeIf { it.isNotBlank() }
+
+            val entries = tObj["animethemeentries"]?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+            val rawEpisodes = entries.mapNotNull { entryElem ->
+                entryElem.takeIf { it !is JsonNull }?.jsonObject
+                    ?.get("episodes")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                    ?.takeIf { it.isNotBlank() }
+            }.firstOrNull()
+            val epRange = rawEpisodes?.let { eps ->
+                if (eps.startsWith("ep", ignoreCase = true)) {
+                    eps
+                } else if (eps.contains("-") || eps.contains(",")) {
+                    "eps $eps"
+                } else {
+                    "ep $eps"
+                }
+            }
+
+            val bestVideo = entries.flatMap { entryElem ->
+                entryElem.takeIf { it !is JsonNull }?.jsonObject
+                    ?.get("videos")?.takeIf { it !is JsonNull }?.jsonObject
+                    ?.get("nodes")?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+                    .mapNotNull { vidElem ->
+                        val vObj = vidElem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+                        val link = vObj["link"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                            ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        val mime = vObj["mimetype"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+                        val nc = vObj["nc"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.booleanOrNull ?: false
+                        val res = vObj["resolution"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+                        val size = vObj["size"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull ?: Long.MAX_VALUE
+                        VideoCandidate(
+                            isVideoMime = mime.startsWith("video/", ignoreCase = true) ||
+                                link.endsWith(".webm", ignoreCase = true) ||
+                                link.endsWith(".mp4", ignoreCase = true),
+                            isNoCredit = nc,
+                            resolution = res,
+                            size = size,
+                            link = link,
+                        )
+                    }
+            }.maxWithOrNull(
+                compareBy<VideoCandidate> { it.isVideoMime }
+                    .thenBy { it.isNoCredit }
+                    .thenBy { it.resolution }
+                    .thenByDescending { it.size },
+            )
+
+            AnimeThemeSong(
+                label = "$type $seq",
+                title = title,
+                artist = artist,
+                episodeRange = epRange,
+                searchQuery = listOfNotNull(title, artist, animeTitle).joinToString(" "),
+                videoUrl = bestVideo?.link,
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private val SEQUEL_SEASON_TITLE_REGEX = Regex(
+    """\b(?:Season\s+[2-9]\d*|[2-9]\d*(?:nd|rd|th)\s+Season|(?:Part|Cour)\s+[2-9]\d*|Final\s+Season|Final\s+Chapters?)\b""",
+    RegexOption.IGNORE_CASE,
+)
+
+internal fun isSequelSeasonTitle(title: String?): Boolean {
+    if (title.isNullOrBlank()) return false
+    return SEQUEL_SEASON_TITLE_REGEX.containsMatchIn(title)
+}
+
+internal fun parseTvMazeBestBackdropUrl(body: String): String? {
+    if (body.isBlank()) return null
+    return try {
+        val arr = REPO_LENIENT_JSON.parseToJsonElement(body).jsonArray
+        data class BgCandidate(val width: Int, val height: Int, val url: String)
+        val candidates = arr.mapNotNull { elem ->
+            val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+            val type = obj["type"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            if (!type.equals("background", ignoreCase = true)) return@mapNotNull null
+            val orig = obj["resolutions"]?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("original")?.takeIf { it !is JsonNull }?.jsonObject
+                ?: return@mapNotNull null
+            val url = orig["url"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val w = orig["width"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+            val h = orig["height"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull ?: 0
+            if (w < 1280 || (h > 0 && w <= h)) return@mapNotNull null
+            BgCandidate(width = w, height = h, url = url)
+        }
+        candidates.maxByOrNull { it.width.toLong() * it.height.toLong() }?.url
+    } catch (_: Exception) {
+        null
+    }
+}
+
+internal fun parseItunesTrackMetaJson(
+    body: String,
+    expectedTitle: String,
+    expectedArtist: String?,
+): Triple<String?, String?, Long?> {
+    if (body.isBlank()) return Triple(null, null, null)
+    return try {
+        val results = REPO_LENIENT_JSON.parseToJsonElement(body).jsonObject["results"]
+            ?.takeIf { it !is JsonNull }?.jsonArray.orEmpty()
+        if (results.isEmpty()) return Triple(null, null, null)
+        val normExpected = normalizeAnimeTitle(expectedTitle)
+        val normArtist = expectedArtist?.let(::normalizeAnimeTitle).orEmpty()
+
+        val ranked = results.mapNotNull { elem ->
+            val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+            val art100 = obj["artworkUrl100"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val art300 = art100.replace(Regex("""/\d+x\d+bb(\.\w+)$"""), "/300x300bb$1")
+            val trackName = obj["trackName"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+            val artistName = obj["artistName"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content.orEmpty()
+            val album = obj["collectionName"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val duration = obj["trackTimeMillis"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                ?.takeIf { it > 0L }
+            val nt = normalizeAnimeTitle(trackName)
+            val na = normalizeAnimeTitle(artistName)
+            var score = 0
+            if (normExpected.isNotBlank() && nt.contains(normExpected)) score += 3
+            if (normArtist.isNotBlank() && na.contains(normArtist)) score += 2
+            score to Triple(art300, album, duration)
+        }
+        ranked.maxByOrNull { it.first }?.second ?: Triple(null, null, null)
+    } catch (_: Exception) {
+        Triple(null, null, null)
+    }
 }

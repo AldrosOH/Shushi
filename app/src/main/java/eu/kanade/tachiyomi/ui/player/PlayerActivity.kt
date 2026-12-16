@@ -205,6 +205,8 @@ class PlayerActivity : BaseActivity() {
         registerSecureActivity(this)
         super.onCreate(savedInstanceState)
 
+        eu.kanade.tachiyomi.data.music.AnimeThemePlaybackManager.pause()
+
         setupMediaSession()
         viewModel.setupPlayerOrientation()
         updateDiscordRPC(exitingPlayer = false)
