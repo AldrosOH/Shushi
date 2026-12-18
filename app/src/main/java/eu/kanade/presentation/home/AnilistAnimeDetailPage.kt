@@ -149,6 +149,7 @@ fun AnilistAnimeDetailPage(
     onRetry: () -> Unit,
     onSelectTab: (DetailTab) -> Unit,
     onSelectSeason: (Int) -> Unit,
+    onSelectMusicSeason: (Int?) -> Unit = {},
     onEpisodeVisible: (Int) -> Unit = {},
     onResolveMusicVideoUrl: suspend (AnimeThemeSong) -> String? = { null },
     onClickContinueOrWatch: () -> Unit,
@@ -166,7 +167,7 @@ fun AnilistAnimeDetailPage(
     val trailer = state.detail?.trailer
     val pageContext = LocalContext.current
     var isPlayingTrailer by remember(anime?.id) { mutableStateOf(false) }
-    val currentThemeSongs = state.themeSongs
+    val currentThemeSongs = state.filteredThemeSongs
     val playbackManager = AnimeThemePlaybackManager
     val activeManagerSong = playbackManager.currentSong?.takeIf {
         anime != null && playbackManager.currentAnimeId == anime.id
@@ -435,6 +436,19 @@ fun AnilistAnimeDetailPage(
                                     }
                                 }
 
+                                if (state.musicSeasonNumbers.size > 1) {
+                                    item(key = "music_season_filters") {
+                                        MusicSeasonFilterRow(
+                                            seasonNumbers = state.musicSeasonNumbers,
+                                            selectedSeasonNumber = state.selectedMusicSeasonNumber,
+                                            onSelectSeason = onSelectMusicSeason,
+                                        )
+                                    }
+                                }
+
+                                val showSeasonTag = state.selectedMusicSeasonNumber == null &&
+                                    state.musicSeasonNumbers.size > 1
+
                                 if (currentThemeSongs.isEmpty()) {
                                     item(key = "music_empty") {
                                         Box(
@@ -450,8 +464,11 @@ fun AnilistAnimeDetailPage(
                                                     strokeWidth = 2.dp,
                                                 )
                                             } else {
+                                                val emptyMessage = state.selectedMusicSeasonNumber?.let { seasonNum ->
+                                                    "No theme songs found for Season $seasonNum."
+                                                } ?: "No theme songs found."
                                                 Text(
-                                                    text = "No theme songs found.",
+                                                    text = emptyMessage,
                                                     color = HomeTextSecondary,
                                                     fontSize = 14.sp,
                                                 )
@@ -464,9 +481,9 @@ fun AnilistAnimeDetailPage(
                                     }
                                     itemsIndexed(
                                         items = currentThemeSongs,
-                                        key = { _, it -> "music_${it.label}_${it.title}" },
+                                        key = { _, it -> "music_${AnimeThemePlaybackManager.songKey(it)}" },
                                     ) { index, song ->
-                                        val rowKey = "${song.label}_${song.title}"
+                                        val rowKey = AnimeThemePlaybackManager.songKey(song)
                                         val isCurrentTrack = anime != null &&
                                             playbackManager.currentAnimeId == anime.id &&
                                             playbackManager.currentSongKey == rowKey
@@ -475,6 +492,7 @@ fun AnilistAnimeDetailPage(
                                             trackNumber = index + 1,
                                             song = song,
                                             fallbackArtworkUrl = anime.coverImage,
+                                            showSeasonTag = showSeasonTag,
                                             isPlaying = isCurrentTrack && playbackManager.isPlaying,
                                             isLoading = isBufferingTrack,
                                             onClick = { launchThemeSong(song) },
@@ -1484,10 +1502,46 @@ internal fun EpisodesFilterControlsRow(
 }
 
 @Composable
+private fun MusicSeasonFilterRow(
+    seasonNumbers: List<Int>,
+    selectedSeasonNumber: Int?,
+    onSelectSeason: (Int?) -> Unit,
+) {
+    val options: List<Int?> = remember(seasonNumbers) { listOf(null) + seasonNumbers }
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(
+            items = options,
+            key = { seasonNum -> "music_filter_${seasonNum ?: "all"}" },
+        ) { seasonNum ->
+            val selected = seasonNum == selectedSeasonNumber
+            val label = if (seasonNum == null) "All Seasons" else "Season $seasonNum"
+            Surface(
+                onClick = { onSelectSeason(seasonNum) },
+                shape = CircleShape,
+                color = if (selected) Color.White else KurosawSurfaceBg,
+                border = BorderStroke(1.dp, if (selected) Color.White else DetailButtonBorder),
+            ) {
+                Text(
+                    text = label,
+                    color = if (selected) HomeBackground else Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun KurosawMusicRowCard(
     trackNumber: Int,
     song: AnimeThemeSong,
     fallbackArtworkUrl: String?,
+    showSeasonTag: Boolean,
     isPlaying: Boolean,
     isLoading: Boolean,
     onClick: () -> Unit,
@@ -1603,7 +1657,11 @@ private fun KurosawMusicRowCard(
                         fontWeight = FontWeight.Medium,
                     )
                 }
-                val rightTag = listOfNotNull(song.label, song.episodeRange).joinToString(" · ")
+                val rightTag = listOfNotNull(
+                    song.seasonNumber?.takeIf { showSeasonTag }?.let { "S$it" },
+                    song.label,
+                    song.episodeRange,
+                ).joinToString(" · ")
                 Text(
                     text = rightTag,
                     color = Color(0xFF888D9C),

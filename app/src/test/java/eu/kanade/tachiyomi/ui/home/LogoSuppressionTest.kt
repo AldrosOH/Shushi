@@ -47,15 +47,28 @@ class LogoSuppressionTest {
     }
 
     @Test
-    fun franchiseMoviesSuppressInheritedSeriesLogoWhileStandaloneMoviesKeepIt() {
+    fun moviesWithDedicatedLogosKeepThemWhileExactParentDuplicatesSuppress() {
         val demonSlayerTv = anime(101922, "Demon Slayer: Kimetsu no Yaiba", "TV")
         val parentRel = AnilistRelationEntry("PARENT", demonSlayerTv)
+        val tvLogo = "https://taizen.moe/i/art/35357"
+        val movieLogo = "https://anipm.pk/logos/t/w3H7PDwwss5SLuMQ8UBrAProasG.webp"
 
+        assertFalse(
+            shouldSuppressSeriesLogoForMedia(
+                format = "MOVIE",
+                title = "Demon Slayer: Kimetsu no Yaiba Infinity Castle",
+                relations = listOf(parentRel),
+                resolvedLogoUrl = movieLogo,
+                parentLogoUrls = setOf(tvLogo),
+            ),
+        )
         assertTrue(
             shouldSuppressSeriesLogoForMedia(
                 format = "MOVIE",
                 title = "Demon Slayer: Kimetsu no Yaiba Infinity Castle",
                 relations = listOf(parentRel),
+                resolvedLogoUrl = tvLogo,
+                parentLogoUrls = setOf(tvLogo),
             ),
         )
         assertFalse(
@@ -63,18 +76,46 @@ class LogoSuppressionTest {
                 format = "MOVIE",
                 title = "Your Name.",
                 relations = emptyList(),
+                resolvedLogoUrl = "https://anipm.pk/logos/t/zKI7UKmsB5ywy6Rjs3wWvBfhafJ.webp",
+                parentLogoUrls = emptySet(),
             ),
         )
     }
 
     @Test
-    fun tvSeasonSequelsSuppressBaseSeriesLogoWhileFirstSeasonKeepsIt() {
-        val trS1 = anime(120120, "Tokyo Revengers", "TV")
-        val trRel = AnilistRelationEntry("PREQUEL", trS1)
+    fun sequelSeasonsWithAniPmLogosMatchBetweenFeaturedAndDetail() {
+        val rampartsS1 = anime(186497, "The Ramparts of Ice", "TV")
+        val rampartsRel = AnilistRelationEntry("PREQUEL", rampartsS1)
+        val sharedAniPmLogo = "https://anipm.pk/logos/t/a5okATkpmXxAClSnAjGP4ums77c.webp"
+        val trS1Logo = "https://taizen.moe/i/art/41728"
+        val trS2Logo = "https://anipm.pk/logos/t/eEGzmdEdVEkduO8IYsltQZo5ejO.webp"
 
-        assertFalse(shouldSuppressSeriesLogoForMedia("TV", "Tokyo Revengers", emptyList()))
-        assertTrue(shouldSuppressSeriesLogoForMedia("TV", "Tokyo Revengers Season 2", listOf(trRel)))
-        assertTrue(shouldSuppressSeriesLogoForMedia("TV", "Jujutsu Kaisen 2nd Season", emptyList()))
-        assertTrue(shouldSuppressSeriesLogoForMedia("TV", "Attack on Titan Final Season", emptyList()))
+        assertFalse(
+            shouldSuppressSeriesLogoForMedia(
+                format = "TV",
+                title = "Tokyo Revengers",
+                relations = emptyList(),
+                resolvedLogoUrl = trS1Logo,
+                parentLogoUrls = emptySet(),
+            ),
+        )
+        assertFalse(
+            shouldSuppressSeriesLogoForMedia(
+                format = "TV",
+                title = "Tokyo Revengers Season 2",
+                relations = listOf(rampartsRel),
+                resolvedLogoUrl = trS2Logo,
+                parentLogoUrls = setOf(trS1Logo),
+            ),
+        )
+        assertFalse(
+            shouldSuppressSeriesLogoForMedia(
+                format = "TV",
+                title = "The Ramparts of Ice Season 2",
+                relations = listOf(rampartsRel),
+                resolvedLogoUrl = sharedAniPmLogo,
+                parentLogoUrls = setOf(sharedAniPmLogo),
+            ),
+        )
     }
 }

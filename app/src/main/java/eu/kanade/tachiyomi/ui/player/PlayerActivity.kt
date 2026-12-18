@@ -741,7 +741,7 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        lifecycleScope.launch(Dispatchers.Main.immediate) {
             try {
                 val playbackData = viewModel.playbackData.value
                 val stateData = viewModel.stateData.value
@@ -756,7 +756,7 @@ class PlayerActivity : BaseActivity() {
                 val anime = stateData.currentAnime ?: return@launch
                 val episode = stateData.currentEpisode ?: return@launch
 
-                DiscordRPCService.setPlayerActivity(
+                DiscordRPCService.enqueuePlayerActivity(
                     context = this@PlayerActivity,
                     PlayerData(
                         incognitoMode = stateData.currentSource?.isNsfw() == true || stateData.incognitoMode,

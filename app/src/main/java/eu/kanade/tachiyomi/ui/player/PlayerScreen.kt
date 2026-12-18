@@ -230,6 +230,9 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize(),
                 mpv = viewModel.mpv,
                 videoOutput = viewModel.videoOutput,
+                onSurfaceSizeChanged = { width, height ->
+                    viewModel.player.updateSurfaceSubtitleScaling(width, height)
+                },
             )
 
             val zoomEnabled by gesturePreferences.gestureZoom.collectAsState()

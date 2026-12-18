@@ -1,12 +1,16 @@
 package eu.kanade.presentation.home
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -14,6 +18,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,10 +28,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -64,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,7 +81,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil3.compose.AsyncImage
 import coil3.imageLoader
 import coil3.request.CachePolicy
@@ -84,6 +97,7 @@ import coil3.toBitmap
 import eu.kanade.tachiyomi.data.music.AnimeThemePlaybackManager
 import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.automirroredrounded.ArrowBack
@@ -705,20 +719,44 @@ internal fun ExpandedSpotifyThemePlayerDialog() {
         }
 
         if (manager.isFullscreenVideo && manager.isVideoMode) {
-            Box(
+            val view = LocalView.current
+            DisposableEffect(context) {
+                val activity = context.findActivity()
+                val previousOrientation = activity?.requestedOrientation
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val targetWindow = dialogWindow ?: activity?.window
+                val controller = targetWindow?.let { w -> WindowCompat.getInsetsController(w, view) }
+                controller?.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller?.hide(WindowInsetsCompat.Type.systemBars())
+                onDispose {
+                    controller?.show(WindowInsetsCompat.Type.systemBars())
+                    if (activity != null && previousOrientation != null) {
+                        activity.requestedOrientation = previousOrientation
+                    }
+                }
+            }
+
+            var showControls by remember { mutableStateOf(true) }
+            LaunchedEffect(showControls, manager.isPlaying, manager.isSeeking) {
+                if (showControls && manager.isPlaying && !manager.isSeeking) {
+                    delay(3_000L)
+                    showControls = false
+                }
+            }
+
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { manager.togglePlay() },
+                    .background(Color.Black),
             ) {
+                val screenRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
                 LiveThemeVideoSurface(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .then(
-                            if (videoRatio >= 1f) {
+                            if (videoRatio >= screenRatio) {
                                 Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(videoRatio)
@@ -729,26 +767,116 @@ internal fun ExpandedSpotifyThemePlayerDialog() {
                             },
                         ),
                 )
+
+                // Dedicated Compose tap layer above TextureView so taps reliably toggle player controls
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(1f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { showControls = !showControls },
+                )
+
                 if (manager.isBuffering) {
                     CircularProgressIndicator(
                         color = Color.White,
                         strokeWidth = 2.5.dp,
                         modifier = Modifier
                             .size(40.dp)
+                            .zIndex(2f)
                             .align(Alignment.Center),
                     )
                 }
-                IconButton(
-                    onClick = { manager.isFullscreenVideo = false },
+
+                AnimatedVisibility(
+                    visible = showControls,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .statusBarsPadding()
-                        .padding(14.dp),
+                        .fillMaxSize()
+                        .zIndex(3f),
                 ) {
-                    FullscreenSquareIcon(
-                        color = Color.White,
-                        modifier = Modifier.size(22.dp),
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        // Centered Play / Pause button
+                        if (!manager.isBuffering) {
+                            Surface(
+                                onClick = { manager.togglePlay() },
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.56f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(60.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (manager.isPlaying) {
+                                            MaterialSymbols.RoundedFilled.Pause
+                                        } else {
+                                            MaterialSymbols.RoundedFilled.PlayArrow
+                                        },
+                                        contentDescription = if (manager.isPlaying) "Pause" else "Play",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(32.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Bottom Timeline bar + Minimize (big <-> small) button
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
+                                    ),
+                                )
+                                .displayCutoutPadding()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = formatThemeDuration(shownCurrentMs) ?: "0:00",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Slider(
+                                value = manager.seekFraction,
+                                onValueChange = { frac -> manager.updateSeekPreview(frac) },
+                                onValueChangeFinished = { manager.commitSeek() },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = Color.White,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f),
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp),
+                            )
+                            Text(
+                                text = formatThemeDuration(totalDurationMs) ?: "--:--",
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            IconButton(
+                                onClick = { manager.isFullscreenVideo = false },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                FullscreenSquareIcon(
+                                    color = Color.White,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
             return@Dialog
@@ -1435,4 +1563,10 @@ private fun LoopRepeatIcon(
             drawCircle(color = color, radius = w * 0.08f, center = Offset(w * 0.50f, h * 0.94f))
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

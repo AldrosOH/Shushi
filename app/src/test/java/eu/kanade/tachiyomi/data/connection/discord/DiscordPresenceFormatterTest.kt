@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.data.connection.discord
 
+import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
@@ -139,8 +140,27 @@ class DiscordPresenceFormatterTest {
             "mp:external/abc123/poster.jpg",
             extractDiscordExternalAssetUri("""{"external_asset_path":"external/abc123/poster.jpg"}"""),
         )
+        assertEquals(
+            "mp:external/abc123/https/s4.anilist.co/poster.jpg",
+            extractDiscordExternalAssetUri("mp:external/abc123/https/s4.anilist.co/poster.jpg"),
+        )
+        assertEquals(
+            "mp:attachments/12345/67890/cover.png",
+            extractDiscordExternalAssetUri("mp:attachments/12345/67890/cover.png"),
+        )
+        assertEquals(
+            "mp:attachments/12345/67890/cover.png",
+            extractDiscordExternalAssetUri("""{"id":"mp:attachments/12345/67890/cover.png"}"""),
+        )
         assertNull(extractDiscordExternalAssetUri("mp:external/Not Found"))
         assertNull(extractDiscordExternalAssetUri(null))
+
+        val wsJson = Json { ignoreUnknownKeys = true }
+        val heartbeatAck = wsJson.decodeFromString<Res>("""{"op":11}""")
+        assertEquals(11, heartbeatAck.op)
+        assertNull(heartbeatAck.t)
+        assertNull(heartbeatAck.s)
+        assertNull(heartbeatAck.d)
 
         assertEquals(
             "mp:external/abc123/poster.jpg",
@@ -153,5 +173,40 @@ class DiscordPresenceFormatterTest {
         assertNull(
             normalizeDiscordAssetUri("https://raw.githubusercontent.com/AldrosOH/Shushi/main/.github/assets/logo.png"),
         )
+    }
+
+    @Test
+    fun normalizesAndBuildsPosterFallbackCandidates() {
+        assertEquals(
+            "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg",
+            normalizePosterCandidateUrl("//s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"),
+        )
+        assertEquals(
+            "https://cdn.example.com/my%20poster.jpg",
+            normalizePosterCandidateUrl("https://cdn.example.com/my poster.jpg"),
+        )
+        assertNull(normalizePosterCandidateUrl(""))
+        assertNull(normalizePosterCandidateUrl("/relative/poster.jpg"))
+
+        assertEquals(
+            listOf(
+                "https://ext.cdn/poster.jpg",
+                "https://s4.anilist.co/cover.jpg",
+                "https://cdn.myanimelist.net/cover.jpg",
+            ),
+            buildPosterAssetCandidates(
+                primaryUrl = "https://ext.cdn/poster.jpg",
+                fallbackUrls = listOf(
+                    "https://ext.cdn/poster.jpg",
+                    "https://s4.anilist.co/cover.jpg",
+                    "invalid-path",
+                    "https://cdn.myanimelist.net/cover.jpg",
+                ),
+            ),
+        )
+        assertEquals("#", DISCORD_BUTTON_URL)
+        assertEquals("abc.def.ghi", sanitizeDiscordToken(" \"abc.def.ghi\" "))
+        assertEquals("", sanitizeDiscordToken("\"null\""))
+        assertEquals("", sanitizeDiscordToken("undefined"))
     }
 }

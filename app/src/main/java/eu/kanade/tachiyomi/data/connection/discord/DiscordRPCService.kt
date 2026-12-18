@@ -21,11 +21,14 @@ import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.system.notificationBuilder
+import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import mihon.app.di.AppGraph
@@ -56,7 +59,7 @@ class DiscordRPCService : Service() {
         graph.inject(this)
         super.onCreate()
 
-        val token = connectionPreferences.connectionToken(connectionManager.discord).get()
+        val token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get())
         if (token.isBlank()) {
             connectionPreferences.enableDiscordRPC.set(false)
             stopSelf()
@@ -70,9 +73,17 @@ class DiscordRPCService : Service() {
         }
 
         try {
-            rpc = if (token.isNotBlank()) DiscordRPC(token, status) else null
+            rpc = DiscordRPC(
+                token = token,
+                status = status,
+                onAuthFailed = { handleAuthExpired(applicationContext) },
+            )
             try {
-                discordScope.launch(Dispatchers.IO) { clearActivity() }
+                discordScope.launch(Dispatchers.IO) {
+                    if (playerActivityJob?.isActive != true) {
+                        rpc?.clearRPC()
+                    }
+                }
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to clear initial activity" }
                 stopSelf()
@@ -96,13 +107,13 @@ class DiscordRPCService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val token = connectionPreferences.connectionToken(connectionManager.discord).get()
+        notification(this)
+
+        val token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get())
         if (!connectionPreferences.enableDiscordRPC.get() || token.isBlank()) {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        notification(this)
 
         when (intent?.action) {
             ACTION_RESTART -> restartRPC()
@@ -118,7 +129,7 @@ class DiscordRPCService : Service() {
             rpc = null
 
             // Get fresh token and status
-            val token = connectionPreferences.connectionToken(connectionManager.discord).get()
+            val token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get())
             if (token.isBlank()) {
                 stopSelf()
                 return
@@ -131,9 +142,15 @@ class DiscordRPCService : Service() {
             }
 
             // Reinitialize RPC
-            rpc = DiscordRPC(token, status)
+            rpc = DiscordRPC(
+                token = token,
+                status = status,
+                onAuthFailed = { handleAuthExpired(applicationContext) },
+            )
             discordScope.launch(Dispatchers.IO) {
-                clearActivity()
+                if (playerActivityJob?.isActive != true) {
+                    rpc?.clearRPC()
+                }
             }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to restart discord rpc" }
@@ -183,6 +200,7 @@ class DiscordRPCService : Service() {
         private val handler = Handler(Looper.getMainLooper())
         private val job = SupervisorJob()
         internal val discordScope = CoroutineScope(Dispatchers.IO + job)
+        private var playerActivityJob: Job? = null
 
         private const val ACTION_RESTART = "${BuildConfig.APPLICATION_ID}.DISCORD_RPC_RESTART"
 
@@ -191,7 +209,7 @@ class DiscordRPCService : Service() {
             val connectionPreferences = context.appGraph.connectionPreferences
 
             handler.removeCallbacksAndMessages(null)
-            val token = connectionPreferences.connectionToken(connectionManager.discord).get()
+            val token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get())
             if (connectionPreferences.enableDiscordRPC.get()) {
                 if (token.isBlank()) {
                     connectionPreferences.enableDiscordRPC.set(false)
@@ -226,8 +244,12 @@ class DiscordRPCService : Service() {
             val connectionManager = context.appGraph.connectionManager
             val connectionPreferences = context.appGraph.connectionPreferences
 
-            val token = connectionPreferences.connectionToken(connectionManager.discord).get()
+            val token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get())
             if (connectionPreferences.enableDiscordRPC.get() && token.isNotBlank()) {
+                if (rpc == null) {
+                    start(context)
+                    return
+                }
                 val restartIntent = Intent(context, DiscordRPCService::class.java).apply {
                     action = ACTION_RESTART
                 }
@@ -254,6 +276,33 @@ class DiscordRPCService : Service() {
             }
 
         private val externalAssetCache = ConcurrentHashMap<String, String>()
+        private val titlePosterAssetCache = ConcurrentHashMap<String, String>()
+
+        @Volatile
+        private var authExpiredNotified = false
+
+        internal fun handleAuthExpired(context: Context) {
+            if (authExpiredNotified) return
+            authExpiredNotified = true
+            val appCtx = context.applicationContext
+            val connectionPreferences = appCtx.appGraph.connectionPreferences
+            val connectionManager = appCtx.appGraph.connectionManager
+            connectionPreferences.enableDiscordRPC.set(false)
+            connectionPreferences.connectionToken(connectionManager.discord).delete()
+            connectionManager.discord.logout()
+            playerActivityJob?.cancel()
+            playerActivityJob = null
+            rpc?.closeRPC()
+            rpc = null
+            handler.post {
+                appCtx.toast("Discord session expired — please sign in again in Settings > Connections")
+                stop(appCtx, delay = 0L)
+            }
+        }
+
+        internal fun resetAuthExpiredFlag() {
+            authExpiredNotified = false
+        }
 
         @Volatile
         private var shushiLogoReachable: Boolean? = null
@@ -277,8 +326,21 @@ class DiscordRPCService : Service() {
             updateDiscordRPC(context, playerData, discordScreen)
         }
 
+        internal fun enqueuePlayerActivity(
+            context: Context,
+            playerData: PlayerData,
+        ) {
+            val appCtx = context.applicationContext
+            playerActivityJob?.cancel()
+            playerActivityJob = discordScope.launch(Dispatchers.IO) {
+                setPlayerActivity(context = appCtx, playerData = playerData)
+            }
+        }
+
         internal suspend fun clearActivity() {
             handler.removeCallbacksAndMessages(null)
+            playerActivityJob?.cancel()
+            playerActivityJob = null
             try {
                 rpc?.clearRPC()
             } catch (e: CancellationException) {
@@ -333,9 +395,15 @@ class DiscordRPCService : Service() {
             )
 
             val rpcExternalAsset = getRPCExternalAsset(context)
+            val smallImage = withTimeoutOrNull(4_000L) {
+                resolveShushiLogoAsset(DiscordRPCExternalAsset.defaultClient, rpcExternalAsset)
+            }
             val largeImage = normalizeDiscordAssetUri(playerData.thumbnailUrl)
+                ?: smallImage
                 ?: resolveScreenImageAsset(rpcExternalAsset, discordScreen.imageUrl)
-            val smallImage = resolveShushiLogoAsset(context.appGraph.networkHelper.client, rpcExternalAsset)
+            logcat(LogPriority.INFO) {
+                "updateDiscordRPC: details=${texts.details}, state=${texts.state}, largeImage=${largeImage != null}, smallImage=${smallImage != null}"
+            }
 
             val timestamps = when {
                 !showTimestamp -> null
@@ -349,21 +417,22 @@ class DiscordRPCService : Service() {
                 else -> DiscordActivity.Timestamps(start = playerData.startTimestamp ?: since)
             }
 
-            val buttons = if (showButtons) {
+            val validButtons = if (showButtons) {
                 buildList {
-                    if (showDownloadButton) add(DOWNLOAD_BUTTON_LABEL)
-                    if (showDiscordButton) add(DISCORD_BUTTON_LABEL)
-                }.takeIf { it.isNotEmpty() }
+                    if (showDownloadButton && DOWNLOAD_BUTTON_URL.startsWith("http", ignoreCase = true)) {
+                        add(DOWNLOAD_BUTTON_LABEL to DOWNLOAD_BUTTON_URL)
+                    }
+                    if (showDiscordButton && DISCORD_BUTTON_URL.startsWith("http", ignoreCase = true)) {
+                        add(DISCORD_BUTTON_LABEL to DISCORD_BUTTON_URL)
+                    }
+                }
             } else {
-                null
+                emptyList()
             }
-
-            val metadata = buttons?.let {
+            val buttons = validButtons.map { it.first }.takeIf { it.isNotEmpty() }
+            val metadata = validButtons.takeIf { it.isNotEmpty() }?.let { list ->
                 DiscordActivity.Metadata(
-                    buttonUrls = buildList {
-                        if (showDownloadButton) add(DOWNLOAD_BUTTON_URL)
-                        if (showDiscordButton) add(DISCORD_BUTTON_URL)
-                    },
+                    buttonUrls = list.map { it.second },
                 )
             }
 
@@ -391,7 +460,24 @@ class DiscordRPCService : Service() {
             context: Context,
             playerData: PlayerData = PlayerData(),
         ) {
-            if (rpc == null || playerData.animeId == null) return
+            if (playerData.animeId == null) return
+
+            if (rpc == null) {
+                val connectionPreferences = context.appGraph.connectionPreferences
+                val token = sanitizeDiscordToken(
+                    connectionPreferences.connectionToken(context.appGraph.connectionManager.discord).get(),
+                )
+                if (connectionPreferences.enableDiscordRPC.get() && token.isNotBlank()) {
+                    withContext(Dispatchers.Main) {
+                        start(context.applicationContext)
+                    }
+                    repeat(15) {
+                        if (rpc != null) return@repeat
+                        kotlinx.coroutines.delay(150L)
+                    }
+                }
+            }
+            if (rpc == null) return
 
             try {
                 val categories = getCategories(context, playerData.animeId)
@@ -406,7 +492,12 @@ class DiscordRPCService : Service() {
                 withContext(Dispatchers.IO) {
                     val rpcExternalAsset = getRPCExternalAsset(context)
                     val animeThumbnail = if (!discordIncognito) {
-                        resolveDiscordExternalAsset(rpcExternalAsset, playerData.thumbnailUrl)
+                        resolveAnimePosterAsset(
+                            context = context,
+                            discordRpcExternalAsset = rpcExternalAsset,
+                            animeTitle = animeTitle,
+                            primaryUrl = playerData.thumbnailUrl,
+                        )
                     } else {
                         null
                     }
@@ -459,13 +550,11 @@ class DiscordRPCService : Service() {
 
         private suspend fun getRPCExternalAsset(context: Context): DiscordRPCExternalAsset {
             val connectionManager = context.appGraph.connectionManager
-            val networkService = context.appGraph.networkHelper
             val connectionPreferences = context.appGraph.connectionPreferences
-            val client = networkService.client
             return DiscordRPCExternalAsset(
                 applicationId = RICH_PRESENCE_APPLICATION_ID,
-                token = connectionPreferences.connectionToken(connectionManager.discord).get(),
-                client = client,
+                token = sanitizeDiscordToken(connectionPreferences.connectionToken(connectionManager.discord).get()),
+                client = DiscordRPCExternalAsset.defaultClient,
                 json = json,
             )
         }
@@ -505,11 +594,55 @@ class DiscordRPCService : Service() {
             }
         }
 
+        private suspend fun resolveAnimePosterAsset(
+            context: Context,
+            discordRpcExternalAsset: DiscordRPCExternalAsset,
+            animeTitle: String?,
+            primaryUrl: String?,
+        ): String? {
+            val cleanPrimary = normalizePosterCandidateUrl(primaryUrl)
+            if (cleanPrimary != null) {
+                resolveDiscordExternalAsset(discordRpcExternalAsset, cleanPrimary)?.let { resolved ->
+                    animeTitle?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let { key ->
+                        titlePosterAssetCache[key] = resolved
+                    }
+                    return resolved
+                }
+            }
+
+            val titleKey = animeTitle?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (titleKey != null) {
+                titlePosterAssetCache[titleKey]?.let { return it }
+            }
+
+            val fallbackUrls = if (!animeTitle.isNullOrBlank()) {
+                withTimeoutOrNull(4_000L) {
+                    runCatching {
+                        context.appGraph.anilistDiscoveryRepository.resolvePublicPosterUrls(animeTitle)
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
+            } else {
+                emptyList()
+            }
+
+            val candidates = buildPosterAssetCandidates(primaryUrl = null, fallbackUrls = fallbackUrls)
+            for (candidate in candidates) {
+                val resolved = resolveDiscordExternalAsset(discordRpcExternalAsset, candidate)
+                if (resolved != null) {
+                    if (titleKey != null) {
+                        titlePosterAssetCache[titleKey] = resolved
+                    }
+                    return resolved
+                }
+            }
+            return null
+        }
+
         private suspend fun resolveDiscordExternalAsset(
             discordRpcExternalAsset: DiscordRPCExternalAsset,
             imageUrl: String?,
         ): String? {
-            val cleanUrl = imageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val cleanUrl = normalizePosterCandidateUrl(imageUrl) ?: return null
             if (cleanUrl.startsWith("mp:")) return cleanUrl
             externalAssetCache[cleanUrl]?.let { return it }
 

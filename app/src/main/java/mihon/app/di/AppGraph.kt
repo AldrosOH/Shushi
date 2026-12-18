@@ -127,6 +127,7 @@ interface AppGraph : ViewModelGraph {
     val torrentPreferences: TorrentPreferences
     val advancedPlayerPreferences: AdvancedPlayerPreferences
     val connectionPreferences: ConnectionPreferences
+    val anilistDiscoveryRepository: eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
     // <-- AM
 
     val crashLogUtil: CrashLogUtil

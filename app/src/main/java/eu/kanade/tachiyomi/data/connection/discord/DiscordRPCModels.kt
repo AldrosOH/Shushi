@@ -19,7 +19,7 @@ const val RICH_PRESENCE_APPLICATION_ID = "952899285983326208"
 const val DOWNLOAD_BUTTON_LABEL = "Download"
 const val DOWNLOAD_BUTTON_URL = "https://github.com/AldrosOH/Shushi/releases/latest"
 const val DISCORD_BUTTON_LABEL = "Discord"
-const val DISCORD_BUTTON_URL = "https://discord.gg/yDuHDMwxhv"
+const val DISCORD_BUTTON_URL = "#"
 
 @Serializable
 data class DiscordActivity(
@@ -103,10 +103,10 @@ data class Identity(
 
 @Serializable
 data class Res(
-    val t: String?,
-    val s: Int?,
+    val t: String? = null,
+    val s: Int? = null,
     val op: Int,
-    val d: JsonElement,
+    val d: JsonElement? = null,
 )
 
 enum class OpCode(val value: Int) {

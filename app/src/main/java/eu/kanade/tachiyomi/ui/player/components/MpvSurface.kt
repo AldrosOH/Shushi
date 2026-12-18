@@ -14,6 +14,7 @@ fun MpvSurface(
     modifier: Modifier = Modifier,
     mpv: MPV,
     videoOutput: String,
+    onSurfaceSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
 ) {
     AndroidView(
         modifier = modifier.fillMaxSize(),
@@ -28,6 +29,7 @@ fun MpvSurface(
                             height: Int,
                         ) {
                             mpv.setPropertyString("android-surface-size", "${width}x$height")
+                            onSurfaceSizeChanged(width, height)
                         }
 
                         override fun surfaceCreated(holder: SurfaceHolder) {

@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -19,6 +20,7 @@ import coil3.request.ImageRequest
 import eu.kanade.presentation.home.shouldPreloadNextThemeTrack
 import eu.kanade.presentation.home.upgradeThemeArtworkUrl
 import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
+import eu.kanade.tachiyomi.ui.home.animeThemeSongKey
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import kotlinx.coroutines.CancellationException
@@ -26,9 +28,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Global singleton manager for AnimeThemes music/video playback powered by instance-based [MPV].
@@ -40,6 +46,9 @@ import java.util.concurrent.ConcurrentHashMap
 object AnimeThemePlaybackManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mpvDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AnimeThemeMpv").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     var currentAnimeId by mutableStateOf<Int?>(null)
@@ -108,14 +117,38 @@ object AnimeThemePlaybackManager {
     private var urlResolver: (suspend (AnimeThemeSong) -> String?)? = null
     private val resolvedUrls = ConcurrentHashMap<String, String>()
 
+    @Volatile
     private var activeMpv: MPV? = null
     private var activeSurface: Surface? = null
     private var activeSurfaceWidth: Int = 0
     private var activeSurfaceHeight: Int = 0
 
+    @Volatile
+    private var boundSurfaceRef: Surface? = null
+
+    @Volatile
+    private var lastBoundSurfaceSize: Pair<Int, Int>? = null
+
+    @Volatile
+    private var videoOutputEnabledForMpv = false
+
+    @Volatile
     private var desiredPlaying = true
+
+    @Volatile
     private var loadGeneration = 0L
+
+    @Volatile
+    private var activeMpvFileGeneration = 0L
+    private val pendingStartGenerations = ArrayDeque<Long>()
+    private val surfaceLock = Any()
+    private val dispatchedMpvLoads = AtomicLong(0L)
+    private val startedMpvLoads = AtomicLong(0L)
+
+    @Volatile
     private var hasStartedCurrentFile = false
+    private var lastSwitchElapsedMs = -10_000L
+    private var dispatchJob: Job? = null
     private var resolveJob: Job? = null
     private var preloadJob: Job? = null
     private var nextPreloadStarted = false
@@ -157,8 +190,9 @@ object AnimeThemePlaybackManager {
         override fun eventProperty(property: String) = Unit
 
         override fun eventProperty(property: String, value: Long) {
+            val eventGen = activeMpvFileGeneration
             mainHandler.post {
-                if (!hasActiveTrack) return@post
+                if (!hasActiveTrack || eventGen != loadGeneration) return@post
                 when (property) {
                     "video-params/w" -> if (value > 0L) videoWidth = value.toInt()
                     "video-params/h" -> if (value > 0L) videoHeight = value.toInt()
@@ -167,8 +201,9 @@ object AnimeThemePlaybackManager {
         }
 
         override fun eventProperty(property: String, value: Boolean) {
+            val eventGen = activeMpvFileGeneration
             mainHandler.post {
-                if (!hasActiveTrack) return@post
+                if (!hasActiveTrack || eventGen != loadGeneration) return@post
                 when (property) {
                     "pause" -> {
                         if (hasStartedCurrentFile) {
@@ -194,8 +229,9 @@ object AnimeThemePlaybackManager {
         override fun eventProperty(property: String, value: String) = Unit
 
         override fun eventProperty(property: String, value: Double) {
+            val eventGen = activeMpvFileGeneration
             mainHandler.post {
-                if (!hasActiveTrack || !hasStartedCurrentFile) return@post
+                if (!hasActiveTrack || !hasStartedCurrentFile || eventGen != loadGeneration) return@post
                 when (property) {
                     "duration" -> {
                         if (value > 0.0) {
@@ -224,10 +260,26 @@ object AnimeThemePlaybackManager {
         override fun eventProperty(property: String, value: MPVNode) = Unit
 
         override fun event(eventId: Int, data: MPVNode) {
+            if (eventId == MPV.mpvEvent.MPV_EVENT_START_FILE) {
+                startedMpvLoads.incrementAndGet()
+                val nextGen = synchronized(pendingStartGenerations) {
+                    pendingStartGenerations.removeFirstOrNull()
+                }
+                if (nextGen != null) {
+                    activeMpvFileGeneration = nextGen
+                }
+                return
+            }
+            val eventGen = activeMpvFileGeneration
+            val endMap = if (eventId == MPV.mpvEvent.MPV_EVENT_END_FILE) data.asMap() else null
+            val hasFileError = endMap?.get("file_error") != null
+            val endReason = endMap?.get("reason")?.asString()
+            val hasPendingStart = startedMpvLoads.get() < dispatchedMpvLoads.get()
             mainHandler.post {
                 if (!hasActiveTrack) return@post
                 when (eventId) {
                     MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
+                        if (eventGen != loadGeneration) return@post
                         hasStartedCurrentFile = true
                         endedHandled = false
                         isBuffering = false
@@ -256,11 +308,22 @@ object AnimeThemePlaybackManager {
                         syncServiceState()
                     }
                     MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
-                        isBuffering = false
+                        if (eventGen == loadGeneration) {
+                            isBuffering = false
+                        }
                     }
                     MPV.mpvEvent.MPV_EVENT_END_FILE -> {
-                        // Track failed/ended cleanly before eof-reached if URL couldn't open
-                        if (!hasStartedCurrentFile && activeVideoUrl != null && desiredPlaying) {
+                        if (shouldReportThemeStreamError(
+                                hasFileError = hasFileError,
+                                hasPendingStart = hasPendingStart,
+                                reason = endReason,
+                                eventGeneration = eventGen,
+                                currentGeneration = loadGeneration,
+                                hasStartedCurrentFile = hasStartedCurrentFile,
+                                activeVideoUrl = activeVideoUrl,
+                                desiredPlaying = desiredPlaying,
+                            )
+                        ) {
                             isBuffering = false
                             isPlaying = false
                             playbackErrorMessage = "Failed to stream anime theme"
@@ -272,7 +335,7 @@ object AnimeThemePlaybackManager {
         }
     }
 
-    fun songKey(song: AnimeThemeSong): String = "${song.label}_${song.title}"
+    fun songKey(song: AnimeThemeSong): String = animeThemeSongKey(song)
 
     fun clearError() {
         playbackErrorMessage = null
@@ -289,11 +352,9 @@ object AnimeThemePlaybackManager {
     ) {
         this.appContext = context.applicationContext
         this.urlResolver = resolveVideoUrl
-        this.currentAnimeId = animeId
-        this.animeTitle = animeTitle
         this.fallbackArtworkUrl = fallbackArtworkUrl
-        this.queue = if (songs.isEmpty()) listOf(targetSong) else songs
-        this.queue.forEach { song ->
+        val newQueue = if (songs.isEmpty()) listOf(targetSong) else songs
+        newQueue.forEach { song ->
             val u = song.videoUrl
             if (!u.isNullOrBlank()) {
                 resolvedUrls[songKey(song)] = u
@@ -301,8 +362,27 @@ object AnimeThemePlaybackManager {
         }
 
         val targetKey = songKey(targetSong)
-        val idx = this.queue.indexOfFirst { songKey(it) == targetKey }.takeIf { it >= 0 } ?: 0
-        loadSongAtIndex(index = idx)
+        val targetIdx = newQueue.indexOfFirst { songKey(it) == targetKey }.takeIf { it >= 0 } ?: 0
+
+        if (currentAnimeId == animeId &&
+            currentSongKey == targetKey &&
+            currentSong != null &&
+            playbackErrorMessage == null &&
+            (hasStartedCurrentFile || isBuffering || resolveJob?.isActive == true)
+        ) {
+            this.queue = newQueue
+            this.currentIndex = targetIdx
+            this.currentSong = newQueue.getOrNull(targetIdx) ?: currentSong
+            if (!isPlaying && !isBuffering && hasStartedCurrentFile) {
+                play()
+            }
+            return
+        }
+
+        this.currentAnimeId = animeId
+        this.animeTitle = animeTitle
+        this.queue = newQueue
+        loadSongAtIndex(index = targetIdx)
     }
 
     fun skipPrevious() {
@@ -408,50 +488,68 @@ object AnimeThemePlaybackManager {
         if (isVideoMode == video) return
         isVideoMode = video
         val mpv = activeMpv ?: return
-        if (!video) {
-            runCatching {
-                mpv.setPropertyString("vid", "no")
-                mpv.setPropertyString("vo", "null")
-                mpv.setPropertyString("force-window", "no")
-                mpv.detachSurface()
+        synchronized(surfaceLock) {
+            if (!video) {
+                runCatching {
+                    boundSurfaceRef = null
+                    lastBoundSurfaceSize = null
+                    videoOutputEnabledForMpv = false
+                    mpv.setPropertyString("vid", "no")
+                    mpv.setPropertyString("vo", "null")
+                    mpv.setPropertyString("force-window", "no")
+                    mpv.detachSurface()
+                }
+            } else {
+                bindVideoSurfaceToMpv(mpv)
             }
-        } else {
-            bindVideoSurfaceToMpv(mpv)
         }
     }
 
     fun attachSurface(surface: Surface, width: Int = 0, height: Int = 0) {
-        activeSurface = surface
-        if (width > 0) activeSurfaceWidth = width
-        if (height > 0) activeSurfaceHeight = height
-        val mpv = activeMpv ?: return
-        if (isVideoMode) {
-            bindVideoSurfaceToMpv(mpv)
+        synchronized(surfaceLock) {
+            activeSurface = surface
+            if (width > 0) activeSurfaceWidth = width
+            if (height > 0) activeSurfaceHeight = height
+            val mpv = activeMpv ?: return
+            if (isVideoMode) {
+                bindVideoSurfaceToMpv(mpv)
+            }
         }
     }
 
     fun updateSurfaceSize(surface: Surface, width: Int, height: Int) {
-        if (activeSurface !== surface || width <= 0 || height <= 0) return
-        activeSurfaceWidth = width
-        activeSurfaceHeight = height
-        if (isVideoMode) {
-            runCatching {
-                activeMpv?.setPropertyString("android-surface-size", "${width}x$height")
+        synchronized(surfaceLock) {
+            if (activeSurface !== surface || width <= 0 || height <= 0) return
+            activeSurfaceWidth = width
+            activeSurfaceHeight = height
+            if (isVideoMode) {
+                val targetSize = width to height
+                if (lastBoundSurfaceSize != targetSize) {
+                    runCatching {
+                        activeMpv?.setPropertyString("android-surface-size", "${width}x$height")
+                    }
+                    lastBoundSurfaceSize = targetSize
+                }
             }
         }
     }
 
     fun detachSurface(surface: Surface) {
-        if (activeSurface !== surface) return
-        activeSurface = null
-        activeSurfaceWidth = 0
-        activeSurfaceHeight = 0
-        activeMpv?.let { mpv ->
-            runCatching {
-                mpv.setPropertyString("vid", "no")
-                mpv.setPropertyString("vo", "null")
-                mpv.setPropertyString("force-window", "no")
-                mpv.detachSurface()
+        synchronized(surfaceLock) {
+            if (activeSurface !== surface) return
+            activeSurface = null
+            activeSurfaceWidth = 0
+            activeSurfaceHeight = 0
+            activeMpv?.let { mpv ->
+                runCatching {
+                    boundSurfaceRef = null
+                    lastBoundSurfaceSize = null
+                    videoOutputEnabledForMpv = false
+                    mpv.setPropertyString("vid", "no")
+                    mpv.setPropertyString("vo", "null")
+                    mpv.setPropertyString("force-window", "no")
+                    mpv.detachSurface()
+                }
             }
         }
     }
@@ -467,20 +565,36 @@ object AnimeThemePlaybackManager {
 
     fun stop() {
         loadGeneration++
+        activeMpvFileGeneration = 0L
+        synchronized(pendingStartGenerations) {
+            pendingStartGenerations.clear()
+        }
+        dispatchedMpvLoads.set(0L)
+        startedMpvLoads.set(0L)
+        dispatchJob?.cancel()
         resolveJob?.cancel()
         preloadJob?.cancel()
         desiredPlaying = false
         hasStartedCurrentFile = false
         resumeOnAudioFocusGain = false
+        lastSwitchElapsedMs = -10_000L
 
-        val mpvToClose = activeMpv
-        activeMpv = null
+        val mpvToClose = synchronized(surfaceLock) {
+            val currentMpv = activeMpv
+            activeMpv = null
+            boundSurfaceRef = null
+            lastBoundSurfaceSize = null
+            videoOutputEnabledForMpv = false
+            if (currentMpv != null) {
+                runCatching { currentMpv.setPropertyString("vid", "no") }
+                runCatching { currentMpv.setPropertyString("vo", "null") }
+                runCatching { currentMpv.detachSurface() }
+                runCatching { currentMpv.removeObserver(mpvObserver) }
+            }
+            currentMpv
+        }
         if (mpvToClose != null) {
-            runCatching { mpvToClose.setPropertyString("vid", "no") }
-            runCatching { mpvToClose.setPropertyString("vo", "null") }
-            runCatching { mpvToClose.detachSurface() }
-            runCatching { mpvToClose.removeObserver(mpvObserver) }
-            scope.launch(Dispatchers.IO) {
+            scope.launch(mpvDispatcher) {
                 runCatching { mpvToClose.close() }
             }
         }
@@ -510,9 +624,26 @@ object AnimeThemePlaybackManager {
 
     private fun loadSongAtIndex(index: Int) {
         val target = queue.getOrNull(index) ?: return
+        val wasBuffering = isBuffering
+        val hadPendingLoad = dispatchJob?.isActive == true ||
+            resolveJob?.isActive == true ||
+            startedMpvLoads.get() < dispatchedMpvLoads.get()
+        val nowMs = SystemClock.elapsedRealtime()
+        val coalesceDelayMs = computeThemeSwitchCoalesceDelayMs(
+            timeSinceLastSwitchMs = nowMs - lastSwitchElapsedMs,
+            previousTrackStillLoading = wasBuffering || hadPendingLoad,
+        )
+        lastSwitchElapsedMs = nowMs
+
         val gen = ++loadGeneration
+        dispatchJob?.cancel()
         resolveJob?.cancel()
         preloadJob?.cancel()
+
+        // Silence the outgoing track immediately while rapid switches settle
+        if (hasStartedCurrentFile || isPlaying) {
+            runCatching { activeMpv?.setPropertyBoolean("pause", true) }
+        }
 
         currentIndex = index
         currentSong = target
@@ -533,6 +664,25 @@ object AnimeThemePlaybackManager {
         val key = songKey(target)
         val knownUrl = resolvedUrls[key] ?: target.videoUrl
 
+        if (coalesceDelayMs > 0L) {
+            activeVideoUrl = knownUrl
+            dispatchJob = scope.launch {
+                delay(coalesceDelayMs)
+                if (gen != loadGeneration) return@launch
+                executeTrackLoad(target = target, key = key, knownUrl = knownUrl, gen = gen)
+            }
+        } else {
+            executeTrackLoad(target = target, key = key, knownUrl = knownUrl, gen = gen)
+        }
+    }
+
+    private fun executeTrackLoad(
+        target: AnimeThemeSong,
+        key: String,
+        knownUrl: String?,
+        gen: Long,
+    ) {
+        if (gen != loadGeneration) return
         syncServiceState()
 
         if (!knownUrl.isNullOrBlank()) {
@@ -540,7 +690,6 @@ object AnimeThemePlaybackManager {
             startMpvStream(url = knownUrl, gen = gen)
         } else {
             activeVideoUrl = null
-            runCatching { activeMpv?.command("stop") }
             resolveJob = scope.launch {
                 val resolved = try {
                     urlResolver?.invoke(target)
@@ -581,12 +730,11 @@ object AnimeThemePlaybackManager {
                 it.setOptionString("profile", "fast")
                 it.setOptionString("hwdec", "mediacodec,mediacodec-copy")
                 it.setOptionString("cache", "yes")
-                it.setOptionString("cache-secs", "45")
-                it.setOptionString("demuxer-readahead-secs", "15")
-                it.setOptionString("demuxer-max-bytes", "${24 * 1024 * 1024}")
-                it.setOptionString("demuxer-max-back-bytes", "${8 * 1024 * 1024}")
-                it.setOptionString("network-timeout", "12")
-                it.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2")
+                it.setOptionString("cache-secs", "25")
+                it.setOptionString("demuxer-readahead-secs", "10")
+                it.setOptionString("demuxer-max-bytes", "${12 * 1024 * 1024}")
+                it.setOptionString("demuxer-max-back-bytes", "${4 * 1024 * 1024}")
+                it.setOptionString("network-timeout", "8")
                 it.setOptionString("tls-verify", if (caFile.exists()) "yes" else "no")
                 if (caFile.exists()) {
                     it.setOptionString("tls-ca-file", caFile.absolutePath)
@@ -607,51 +755,89 @@ object AnimeThemePlaybackManager {
 
     private fun startMpvStream(url: String, gen: Long) {
         val ctx = appContext ?: return
-        val mpv = ensureMpvInstance(ctx)
-        if (mpv == null) {
-            isBuffering = false
-            isPlaying = false
-            playbackErrorMessage = "Failed to initialize audio/video player"
-            syncServiceState()
-            return
-        }
         if (gen != loadGeneration) return
-
         requestAudioFocus()
-        applyVolume()
-        runCatching {
-            mpv.setPropertyString("loop-file", if (_isLoopOne) "inf" else "no")
-            mpv.setPropertyBoolean("pause", !desiredPlaying)
-            bindVideoSurfaceToMpv(mpv)
-            mpv.command("loadfile", url, "replace")
-        }.onFailure {
-            if (gen == loadGeneration) {
-                isBuffering = false
-                isPlaying = false
-                playbackErrorMessage = "Failed to stream anime theme"
-                syncServiceState()
+
+        scope.launch(mpvDispatcher) {
+            if (gen != loadGeneration) return@launch
+            val mpv = ensureMpvInstance(ctx)
+            if (mpv == null) {
+                mainHandler.post {
+                    if (gen == loadGeneration) {
+                        isBuffering = false
+                        isPlaying = false
+                        playbackErrorMessage = "Failed to initialize audio/video player"
+                        syncServiceState()
+                    }
+                }
+                return@launch
+            }
+            if (gen != loadGeneration) return@launch
+
+            val vol = if (ducked) 25.0 else 100.0
+            runCatching {
+                mpv.setPropertyBoolean("mute", isMuted)
+                mpv.setPropertyDouble("volume", vol)
+                mpv.setPropertyString("loop-file", if (_isLoopOne) "inf" else "no")
+                mpv.setPropertyBoolean("pause", !desiredPlaying)
+                bindVideoSurfaceToMpv(mpv)
+                synchronized(pendingStartGenerations) {
+                    pendingStartGenerations.addLast(gen)
+                }
+                dispatchedMpvLoads.incrementAndGet()
+                mpv.command("loadfile", url, "replace")
+            }.onFailure {
+                synchronized(pendingStartGenerations) {
+                    pendingStartGenerations.remove(gen)
+                }
+                mainHandler.post {
+                    if (gen == loadGeneration) {
+                        isBuffering = false
+                        isPlaying = false
+                        playbackErrorMessage = "Failed to stream anime theme"
+                        syncServiceState()
+                    }
+                }
             }
         }
     }
 
     private fun bindVideoSurfaceToMpv(mpv: MPV) {
-        val surface = activeSurface
-        if (isVideoMode && surface != null && surface.isValid) {
-            runCatching {
-                mpv.attachSurface(surface)
-                if (activeSurfaceWidth > 0 && activeSurfaceHeight > 0) {
-                    mpv.setPropertyString("android-surface-size", "${activeSurfaceWidth}x$activeSurfaceHeight")
+        synchronized(surfaceLock) {
+            val surface = activeSurface
+            if (isVideoMode && surface != null && surface.isValid) {
+                val targetSize = if (activeSurfaceWidth > 0 && activeSurfaceHeight > 0) {
+                    activeSurfaceWidth to activeSurfaceHeight
+                } else {
+                    null
                 }
-                mpv.setPropertyString("force-window", "yes")
-                mpv.setPropertyString("vo", "gpu")
-                mpv.setPropertyString("vid", "auto")
-            }
-        } else {
-            runCatching {
-                mpv.setPropertyString("vid", "no")
-                mpv.setPropertyString("vo", "null")
-                mpv.setPropertyString("force-window", "no")
-                mpv.detachSurface()
+                runCatching {
+                    if (boundSurfaceRef !== surface) {
+                        mpv.attachSurface(surface)
+                        boundSurfaceRef = surface
+                        lastBoundSurfaceSize = null
+                    }
+                    if (targetSize != null && lastBoundSurfaceSize != targetSize) {
+                        mpv.setPropertyString("android-surface-size", "${targetSize.first}x${targetSize.second}")
+                        lastBoundSurfaceSize = targetSize
+                    }
+                    if (!videoOutputEnabledForMpv) {
+                        mpv.setPropertyString("force-window", "yes")
+                        mpv.setPropertyString("vo", "gpu")
+                        mpv.setPropertyString("vid", "auto")
+                        videoOutputEnabledForMpv = true
+                    }
+                }
+            } else if (videoOutputEnabledForMpv || boundSurfaceRef != null) {
+                runCatching {
+                    boundSurfaceRef = null
+                    lastBoundSurfaceSize = null
+                    videoOutputEnabledForMpv = false
+                    mpv.setPropertyString("vid", "no")
+                    mpv.setPropertyString("vo", "null")
+                    mpv.setPropertyString("force-window", "no")
+                    mpv.detachSurface()
+                }
             }
         }
     }
@@ -756,4 +942,31 @@ object AnimeThemePlaybackManager {
             AnimeThemePlaybackService.startOrUpdate(ctx)
         }
     }
+}
+
+internal fun computeThemeSwitchCoalesceDelayMs(
+    timeSinceLastSwitchMs: Long,
+    previousTrackStillLoading: Boolean,
+    rapidWindowMs: Long = 350L,
+    coalesceDelayMs: Long = 180L,
+): Long {
+    if (previousTrackStillLoading) return coalesceDelayMs
+    if (timeSinceLastSwitchMs in 0L until rapidWindowMs) return coalesceDelayMs
+    return 0L
+}
+
+internal fun shouldReportThemeStreamError(
+    hasFileError: Boolean,
+    hasPendingStart: Boolean = false,
+    reason: String? = "error",
+    eventGeneration: Long,
+    currentGeneration: Long,
+    hasStartedCurrentFile: Boolean,
+    activeVideoUrl: String?,
+    desiredPlaying: Boolean,
+): Boolean {
+    if (!hasFileError || hasPendingStart) return false
+    if (reason != null && reason != "error") return false
+    if (eventGeneration != currentGeneration) return false
+    return !hasStartedCurrentFile && !activeVideoUrl.isNullOrBlank() && desiredPlaying
 }

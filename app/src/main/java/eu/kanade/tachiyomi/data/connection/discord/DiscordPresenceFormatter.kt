@@ -159,7 +159,11 @@ internal fun buildWatchPresenceTexts(
 internal fun extractDiscordExternalAssetUri(rawResponse: String?): String? {
     val trimmed = rawResponse?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     if (trimmed.contains("external/Not Found", ignoreCase = true)) return null
-    if (trimmed.startsWith("mp:external/")) return trimmed
+    if (trimmed.startsWith("mp:external/") || trimmed.startsWith("mp:attachments/")) return trimmed
+    if (trimmed.contains("attachments/")) {
+        val path = trimmed.substringAfter("attachments/").substringBefore("\"")
+        if (path.isNotBlank()) return "mp:attachments/$path"
+    }
     if (trimmed.contains("external/")) {
         val path = trimmed.substringAfter("external/").substringBefore("\"")
         if (path.isNotBlank()) return "mp:external/$path"
@@ -173,4 +177,37 @@ internal fun normalizeDiscordAssetUri(rawUri: String?): String? {
         return null
     }
     return if (trimmed.startsWith("mp:")) trimmed else "mp:$trimmed"
+}
+
+internal fun sanitizeDiscordToken(rawToken: String?): String {
+    if (rawToken.isNullOrBlank()) return ""
+    val cleaned = rawToken.trim().removeSurrounding("\"").trim()
+    if (cleaned.equals("null", ignoreCase = true) || cleaned.equals("undefined", ignoreCase = true)) {
+        return ""
+    }
+    return cleaned
+}
+
+internal fun normalizePosterCandidateUrl(rawUrl: String?): String? {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val normalized = when {
+        trimmed.startsWith("mp:") -> trimmed
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+        else -> return null
+    }
+    if (normalized.contains(" ", ignoreCase = false)) {
+        return normalized.replace(" ", "%20")
+    }
+    return normalized
+}
+
+internal fun buildPosterAssetCandidates(
+    primaryUrl: String?,
+    fallbackUrls: List<String>,
+): List<String> {
+    return (listOf(primaryUrl) + fallbackUrls)
+        .mapNotNull(::normalizePosterCandidateUrl)
+        .distinct()
 }

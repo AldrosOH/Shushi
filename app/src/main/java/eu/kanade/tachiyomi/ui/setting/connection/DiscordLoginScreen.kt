@@ -40,13 +40,21 @@ import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.data.connection.ConnectionManager
+import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCExternalAsset
+import eu.kanade.tachiyomi.data.connection.discord.DiscordRPCService
+import eu.kanade.tachiyomi.data.connection.discord.sanitizeDiscordToken
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import mihon.app.di.appGraph
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Delete
@@ -95,7 +103,8 @@ class DiscordLoginScreen : Screen() {
                                                 try {
                                                     var alt = i.contentWindow.localStorage.token;
                                                     if (alt) {
-                                                        alert(alt.slice(1, -1));
+                                                        try { alt = JSON.parse(alt); } catch (_) {}
+                                                        alert(String(alt));
                                                     } else {
                                                         alert("$JS_TOKEN_NULL");
                                                     }
@@ -110,7 +119,8 @@ class DiscordLoginScreen : Screen() {
                                     try {
                                         var token = localStorage.getItem("token");
                                         if (token) {
-                                            Android.onRetrieveToken(token.slice(1, -1));
+                                            try { token = JSON.parse(token); } catch (_) {}
+                                            Android.onRetrieveToken(String(token));
                                         } else {
                                             fallbackTokenAlert();
                                         }
@@ -165,10 +175,12 @@ class DiscordLoginScreen : Screen() {
                     result: JsResult,
                 ): Boolean {
                     if (message != JS_TOKEN_NULL && message != JS_TOKEN_ERROR) {
-                        login(message, context)
-                        scope.launch(Dispatchers.Main) {
-                            view.loadUrl("about:blank")
-                            navigator.pop()
+                        scope.launch {
+                            val ok = verifyAndLogin(message, context)
+                            if (ok) {
+                                view.loadUrl("about:blank")
+                                navigator.pop()
+                            }
                         }
                     }
                     result.confirm()
@@ -250,10 +262,12 @@ class DiscordLoginScreen : Screen() {
                             @JavascriptInterface
                             fun onRetrieveToken(token: String) {
                                 if (token != JS_TOKEN_NULL && token != JS_TOKEN_ERROR) {
-                                    login(token, context)
-                                    scope.launch(Dispatchers.Main) {
-                                        webView.loadUrl("about:blank")
-                                        navigator.pop()
+                                    scope.launch {
+                                        val ok = verifyAndLogin(token, context)
+                                        if (ok) {
+                                            webView.loadUrl("about:blank")
+                                            navigator.pop()
+                                        }
                                     }
                                 }
                             }
@@ -267,13 +281,43 @@ class DiscordLoginScreen : Screen() {
         }
     }
 
-    private fun login(token: String, context: Context) {
-        val connectionManager: ConnectionManager = context.appGraph.connectionManager
-        val connectionPreferences: ConnectionPreferences = context.appGraph.connectionPreferences
+    private suspend fun verifyAndLogin(rawToken: String, context: Context): Boolean {
+        val cleanToken = sanitizeDiscordToken(rawToken)
+        if (cleanToken.isBlank()) return false
 
-        connectionPreferences.connectionToken(connectionManager.discord).set(token)
-        connectionPreferences.setConnectionCredentials(connectionManager.discord, "Discord", "Logged In")
-        context.toast(MR.strings.login_success)
+        val appCtx = context.applicationContext
+        val verifiedUsername = withContext(Dispatchers.IO) {
+            try {
+                val request = okhttp3.Request.Builder()
+                    .url(DISCORD_USER_API_URL)
+                    .header("Authorization", cleanToken)
+                    .build()
+                DiscordRPCExternalAsset.defaultClient.newCall(request).await().use { response ->
+                    if (!response.isSuccessful) return@withContext null
+                    val body = response.body.string()
+                    val obj = appCtx.appGraph.json.parseToJsonElement(body).jsonObject
+                    obj["username"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content ?: "Discord"
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        if (verifiedUsername == null) {
+            appCtx.toast("Discord verification failed — please try logging in again")
+            return false
+        }
+
+        val connectionManager: ConnectionManager = appCtx.appGraph.connectionManager
+        val connectionPreferences: ConnectionPreferences = appCtx.appGraph.connectionPreferences
+
+        DiscordRPCService.resetAuthExpiredFlag()
+        connectionPreferences.connectionToken(connectionManager.discord).set(cleanToken)
+        connectionPreferences.setConnectionCredentials(connectionManager.discord, verifiedUsername, "Logged In")
+        connectionPreferences.enableDiscordRPC.set(true)
+        DiscordRPCService.restart(appCtx)
+        appCtx.toast(MR.strings.login_success)
+        return true
     }
 
     private fun clearCookies(url: String, context: Context) {

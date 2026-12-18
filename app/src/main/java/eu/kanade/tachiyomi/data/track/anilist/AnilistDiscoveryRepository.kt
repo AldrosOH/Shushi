@@ -291,6 +291,11 @@ data class AnimeThemeSong(
     val artworkUrl: String? = null,
     val albumName: String? = null,
     val durationMs: Long? = null,
+    val seasonNumber: Int? = null,
+    val seasonLabel: String? = null,
+    val seasonAnilistId: Int? = null,
+    val seasonMalId: Int? = null,
+    val seasonAnimeTitle: String? = null,
 )
 
 @Immutable
@@ -599,8 +604,6 @@ class AnilistDiscoveryRepository(
     }
 
     fun peekCachedTitleLogo(anilistId: Int): String? {
-        val cachedTitle = knownAnimeMetaCache[anilistId]?.let { it.englishTitle ?: it.title }
-        if (cachedTitle != null && isSequelSeasonTitle(cachedTitle)) return null
         return tvdbLogoCache[anilistId] ?: anipmArtCache[anilistId]?.logoUrl
     }
 
@@ -722,12 +725,21 @@ class AnilistDiscoveryRepository(
 
             val primaryEnglish = resolvedAnime.englishTitle?.trim()?.takeIf { it.isNotBlank() }
             val fallbackTitle = resolvedAnime.title.trim().takeIf { it.isNotBlank() }
-            val sanitizedPrimary = (primaryEnglish ?: fallbackTitle)?.let(::sanitizeTitleForAnilistSearch)
+            val checkTitle = primaryEnglish ?: fallbackTitle
+            // Never strip sequel/movie subtitles into base Season 1 titles (keeps Season 2 & Movie logos distinct)
+            val allowSanitizedFallback = resolvedAnime.format != "MOVIE" && !isSequelSeasonTitle(checkTitle)
+            val sanitizedPrimary = if (allowSanitizedFallback) {
+                checkTitle?.let(
+                    ::sanitizeTitleForAnilistSearch,
+                )
+            } else {
+                null
+            }
             val rawCandidates = listOfNotNull(
                 primaryEnglish,
                 sanitizedPrimary,
                 fallbackTitle,
-                fallbackTitle?.let(::sanitizeTitleForAnilistSearch),
+                if (allowSanitizedFallback) fallbackTitle?.let(::sanitizeTitleForAnilistSearch) else null,
             ).filter { it.isNotBlank() }.distinct()
 
             val yearStr = resolvedAnime.year?.toString()
@@ -808,11 +820,14 @@ class AnilistDiscoveryRepository(
 
     /**
      * Resolves an English logo accurately across all anime:
-     * 1) Suppresses Season 2+ sequels whose title/format inherits a base Season 1 title logo.
-     * 2) Prefers exact AniList-ID Fanart/Taizen format-matched English clearlogos
-     *    (`HDTVLOGO`/`CLEARLOGO` for series vs `HDMOVIELOGO`/`MOVIELOGO` for movies) so TV series
-     *    like Naruto: Shippuden never accidentally match Movie logos.
-     * 3) Falls back to `anipm` (`/api/anime/art` with `type`) for shows without Fanart English art.
+     * 1) For explicit sequel titles (`Season 2`, `2nd Season`, `Final Season`, etc.), query `anipm`
+     *    first with the exact season title & year so season-specific logos (e.g. Tokyo Revengers
+     *    Season 2) appear while Fanart/Taizen show-level Season 1 logos don't leak onto sequels
+     *    without dedicated artwork.
+     * 2) Otherwise prefers exact AniList-ID Fanart/Taizen format-matched English clearlogos
+     *    (`HDTVLOGO`/`CLEARLOGO` for series vs `HDMOVIELOGO`/`MOVIELOGO`/`CLEARLOGO` for movies),
+     *    falling back to `anipm` (`/api/anime/art` with `type=MOVIE` or `TV`) so movies and shows
+     *    without Fanart English clearlogos still get their dedicated logos.
      */
     suspend fun getAnimeTitleLogo(
         anilistId: Int,
@@ -826,18 +841,33 @@ class AnilistDiscoveryRepository(
             ?: cacheMutex.withLock { detailCache[anilistId]?.anime }
             ?: seasonChainNodeCache[anilistId]?.first
 
-        val checkTitle = resolvedAnime?.englishTitle ?: resolvedAnime?.title
-        if (checkTitle != null && isSequelSeasonTitle(checkTitle)) {
-            return@withContext null
-        }
-
         if (!forceRefresh) {
             tvdbLogoCache[anilistId]?.let { return@withContext it }
             if (isLogoInMissCooldown(anilistId)) return@withContext null
         }
 
+        val checkTitle = resolvedAnime?.englishTitle ?: resolvedAnime?.title
+        val isSequelTitle = checkTitle != null && isSequelSeasonTitle(checkTitle)
         val isMovie = resolvedAnime?.format == "MOVIE"
         val effectiveMal = idMal ?: resolvedAnime?.idMal
+
+        if (isSequelTitle) {
+            val sequelArt = fetchAnipmArt(
+                anilistId = anilistId,
+                idMal = effectiveMal,
+                anime = resolvedAnime,
+                forceRefresh = forceRefresh,
+            )
+            val sequelLogo = sequelArt?.logoUrl
+            if (!sequelLogo.isNullOrBlank()) {
+                tvdbLogoCache[anilistId] = sequelLogo
+                logoMissUntil.remove(anilistId)
+                return@withContext sequelLogo
+            }
+            logoMissUntil[anilistId] = System.currentTimeMillis() + LOGO_MISS_TTL_MS
+            return@withContext null
+        }
+
         val (taizenAssets, _) = fetchTaizenSingleAssets(
             anilistId = anilistId,
             idMal = effectiveMal,
@@ -1158,7 +1188,14 @@ class AnilistDiscoveryRepository(
             }
         }
         if (!isLeader) {
-            return@withContext deferred.await()
+            return@withContext try {
+                deferred.await()
+            } catch (e: CancellationException) {
+                coroutineContext[kotlinx.coroutines.Job]?.let { job ->
+                    if (!job.isActive) throw e
+                }
+                getAnimeThemeSongs(anilistId, malId, animeTitle)
+            }
         }
 
         return@withContext try {
@@ -1374,8 +1411,7 @@ class AnilistDiscoveryRepository(
                 }
                 chunkResults.forEach { (id, art) ->
                     val logo = art?.logoUrl
-                    val cachedTitle = knownAnimeMetaCache[id]?.let { it.englishTitle ?: it.title }
-                    if (!logo.isNullOrBlank() && (cachedTitle == null || !isSequelSeasonTitle(cachedTitle))) {
+                    if (!logo.isNullOrBlank()) {
                         tvdbLogoCache[id] = logo
                         logoMissUntil.remove(id)
                         discovered += logo
@@ -1489,8 +1525,8 @@ class AnilistDiscoveryRepository(
                     val secondary = pair.second?.let { parseTaizenHeroAssets(it, isMovie = isMovie) }
                     extractImdbId(pair.first)?.let { imdbIdCache[anime.id] = it }
                         ?: extractImdbId(pair.second)?.let { imdbIdCache[anime.id] = it }
-                    val suppressSequel = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
-                    val tzLogo = if (suppressSequel) {
+                    val isSequelTitle = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
+                    val tzLogo = if (isSequelTitle) {
                         null
                     } else {
                         when {
@@ -1529,14 +1565,14 @@ class AnilistDiscoveryRepository(
                     val imdb = extractImdbId(pair?.first) ?: extractImdbId(pair?.second)
                     if (imdb != null) imdbIdCache[anime.id] = imdb
 
-                    val suppressSequel = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
+                    val isSequelTitle = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
                     val taizenEnglishLogo = when {
                         primary?.hasEnglishLogo == true -> primary.logoUrl
                         secondary?.hasEnglishLogo == true -> secondary.logoUrl
                         else -> null
                     }
-                    val resolvedLogo = if (suppressSequel) {
-                        null
+                    val resolvedLogo = if (isSequelTitle) {
+                        art?.logoUrl
                     } else {
                         taizenEnglishLogo ?: art?.logoUrl
                     }
@@ -1773,6 +1809,63 @@ class AnilistDiscoveryRepository(
             canonicalMatchCache[key] = OptionalAnilistMatch(null)
         }
         null
+    }
+
+    /**
+     * Resolves publicly reachable anime poster URLs (AniList CDN / Jikan MAL CDN) for features
+     * such as Discord Rich Presence when extension-provided thumbnails are missing or blocked.
+     */
+    suspend fun resolvePublicPosterUrls(animeTitle: String): List<String> = withContext(Dispatchers.IO) {
+        val raw = animeTitle.trim()
+        if (raw.isBlank()) return@withContext emptyList()
+        val key = canonicalContinueTitleKey(raw)
+        val urls = linkedSetOf<String>()
+
+        knownAnimeMetaCache.values
+            .firstOrNull { matchesCanonicalAnilistTitle(it, key) }
+            ?.coverImage
+            ?.takeIf { it.isNotBlank() }
+            ?.let(urls::add)
+
+        val matched = findCanonicalMatch(raw)
+        matched?.coverImage?.takeIf { it.isNotBlank() }?.let(urls::add)
+
+        if (urls.isEmpty()) {
+            val cleanQuery = sanitizeTitleForAnilistSearch(raw)
+            searchAnime(cleanQuery).getOrNull().orEmpty()
+                .firstOrNull { !it.coverImage.isNullOrBlank() }
+                ?.coverImage
+                ?.let(urls::add)
+        }
+
+        if (urls.isEmpty()) {
+            try {
+                val encoded = URLEncoder.encode(sanitizeTitleForAnilistSearch(raw), "UTF-8")
+                val body = metadataClient.newCall(GET("https://api.jikan.moe/v4/anime?q=$encoded&limit=1"))
+                    .awaitSuccess()
+                    .use { it.body.string() }
+                val first = json.parseToJsonElement(body).jsonObject["data"]
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonArray
+                    ?.firstOrNull()
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonObject
+                val jpg = first?.get("images")
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonObject?.get("jpg")
+                    ?.takeIf { it !is JsonNull }
+                    ?.jsonObject
+                jpg?.get("large_image_url")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }?.let(urls::add)
+                jpg?.get("image_url")?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.takeIf { it.isNotBlank() }?.let(urls::add)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+
+        urls.toList()
     }
 
     suspend fun getExploreCatalog(

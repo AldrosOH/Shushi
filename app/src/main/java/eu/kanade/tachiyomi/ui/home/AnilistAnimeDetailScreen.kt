@@ -41,6 +41,7 @@ class AnilistAnimeDetailScreen(
             onRetry = viewModel::refresh,
             onSelectTab = viewModel::selectTab,
             onSelectSeason = viewModel::selectSeason,
+            onSelectMusicSeason = viewModel::selectMusicSeason,
             onEpisodeVisible = viewModel::onEpisodeVisible,
             onResolveMusicVideoUrl = viewModel::resolveSongVideoUrl,
             onClickContinueOrWatch = viewModel::onContinueOrWatchClicked,

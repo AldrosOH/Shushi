@@ -286,8 +286,26 @@ class MPVPlayer(
         mpv.setOptionString("sub-scale", subtitlePreferences.subtitleFontScale.get().toString())
 
         val showBlackBars = if (subtitlePreferences.subtitleBlackBars.get()) "yes" else "no"
+        mpv.setOptionString("sub-ass-scale-with-window", "no")
         mpv.setOptionString("sub-ass-force-margins", showBlackBars)
         mpv.setOptionString("sub-use-margins", showBlackBars)
+    }
+
+    fun updateSurfaceSubtitleScaling(surfaceWidth: Int, surfaceHeight: Int) {
+        if (isExiting || surfaceWidth <= 0 || surfaceHeight <= 0) return
+        val policy = resolveSurfaceSubtitlePolicy(
+            baseFontSize = subtitlePreferences.subtitleFontSize.get(),
+            preferBlackBars = subtitlePreferences.subtitleBlackBars.get(),
+            surfaceWidth = surfaceWidth,
+            surfaceHeight = surfaceHeight,
+        )
+        runCatching {
+            mpv.setPropertyString("sub-scale-by-window", if (policy.scaleByWindow) "yes" else "no")
+            mpv.setPropertyString("sub-ass-scale-with-window", "no")
+            mpv.setPropertyString("sub-use-margins", if (policy.useMargins) "yes" else "no")
+            mpv.setPropertyString("sub-ass-force-margins", if (policy.useMargins) "yes" else "no")
+            mpv.setPropertyString("sub-font-size", policy.effectiveFontSize.toString())
+        }
     }
 
     override fun eventProperty(property: String) {
@@ -468,4 +486,32 @@ class MPVPlayer(
         private const val MPV_DIR = "mpv"
         const val TRACK_LOAD_FAILURE = "Can not open external file "
     }
+}
+
+internal data class SurfaceSubtitlePolicy(
+    val scaleByWindow: Boolean,
+    val useMargins: Boolean,
+    val effectiveFontSize: Int,
+)
+
+internal fun resolveSurfaceSubtitlePolicy(
+    baseFontSize: Int,
+    preferBlackBars: Boolean,
+    surfaceWidth: Int,
+    surfaceHeight: Int,
+): SurfaceSubtitlePolicy {
+    val safeBase = baseFontSize.coerceAtLeast(18)
+    if (surfaceWidth <= 0 || surfaceHeight <= 0 || surfaceHeight <= surfaceWidth) {
+        return SurfaceSubtitlePolicy(
+            scaleByWindow = true,
+            useMargins = preferBlackBars,
+            effectiveFontSize = safeBase,
+        )
+    }
+    val aspectFactor = (surfaceWidth.toFloat() / surfaceHeight.toFloat()).coerceIn(0.50f, 0.75f)
+    return SurfaceSubtitlePolicy(
+        scaleByWindow = false,
+        useMargins = false,
+        effectiveFontSize = (safeBase * aspectFactor).toInt().coerceAtLeast(18),
+    )
 }
