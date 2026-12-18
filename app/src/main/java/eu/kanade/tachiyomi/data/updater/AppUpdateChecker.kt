@@ -37,11 +37,7 @@ class AppUpdateChecker(
 }
 
 val GITHUB_REPO: String by lazy {
-    if (isPreviewBuildType) {
-        "animiruorg/animiru-preview"
-    } else {
-        "animiruorg/Animiru"
-    }
+    "AldrosOH/Shushi"
 }
 
 val RELEASE_TAG: String by lazy {

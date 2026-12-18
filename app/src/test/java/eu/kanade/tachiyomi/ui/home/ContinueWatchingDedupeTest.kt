@@ -161,4 +161,49 @@ class ContinueWatchingDedupeTest {
         assertEquals(30L, groups[0].latest.animeId)
         assertEquals(listOf(30L, 40L, 20L, 10L), groups[0].relatedAnimeIds)
     }
+
+    @Test
+    fun unifiesDifferentSeasonsAndArcsOfSameSeriesIntoSingleContinueWatchingEntry() {
+        val entries = listOf(
+            historyEntry(
+                id = 1,
+                animeId = 10L,
+                episodeId = 126L,
+                title = "Demon Slayer: Kimetsu no Yaiba",
+                epNum = 26.0,
+                seenAtEpochMs = 1_000L,
+            ),
+            historyEntry(
+                id = 2,
+                animeId = 20L,
+                episodeId = 203L,
+                title = "Demon Slayer: Kimetsu no Yaiba Entertainment District Arc",
+                epNum = 3.0,
+                seenAtEpochMs = 5_000L,
+            ),
+            historyEntry(
+                id = 3,
+                animeId = 30L,
+                episodeId = 301L,
+                title = "One Piece",
+                epNum = 1.0,
+                seenAtEpochMs = 2_000L,
+            ),
+            historyEntry(
+                id = 4,
+                animeId = 40L,
+                episodeId = 402L,
+                title = "One Punch Man",
+                epNum = 2.0,
+                seenAtEpochMs = 3_000L,
+            ),
+        )
+
+        val groups = deduplicateHistoryByNormalizedTitle(entries)
+        assertEquals(3, groups.size)
+        assertEquals(20L, groups[0].latest.animeId)
+        assertEquals(listOf(20L, 10L), groups[0].relatedAnimeIds)
+        assertEquals("one punch man", groups[1].normalizedTitle)
+        assertEquals("one piece", groups[2].normalizedTitle)
+    }
 }

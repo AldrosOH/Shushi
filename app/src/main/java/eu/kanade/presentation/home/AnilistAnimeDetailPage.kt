@@ -9,8 +9,17 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -78,6 +87,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -281,6 +291,7 @@ fun AnilistAnimeDetailPage(
                         state.detail?.relations.orEmpty().chunked(relationColumns)
                     }
                     var sortNewestFirst by remember(anime.id) { mutableStateOf(false) }
+                    var isEpisodeGridMode by remember(anime.id) { mutableStateOf(false) }
                     var episodeSearchQuery by remember(anime.id, state.selectedSeasonIndex) { mutableStateOf("") }
                     val displayedEpisodes = remember(state.episodes, sortNewestFirst, episodeSearchQuery) {
                         val q = episodeSearchQuery.trim()
@@ -397,28 +408,54 @@ fun AnilistAnimeDetailPage(
                                     item(key = "episodes_controls_row") {
                                         EpisodesFilterControlsRow(
                                             sortNewestFirst = sortNewestFirst,
+                                            isGridMode = isEpisodeGridMode,
                                             episodeCount = displayedEpisodes.size,
                                             isMovie = anime.format == "MOVIE",
                                             onToggleSort = { sortNewestFirst = !sortNewestFirst },
+                                            onToggleGridMode = { isEpisodeGridMode = !isEpisodeGridMode },
                                         )
                                     }
-                                    items(
-                                        items = displayedEpisodes,
-                                        key = { "detail_ep_${state.selectedSeasonIndex}_${it.number}" },
-                                        contentType = { "episode_row" },
-                                    ) { ep ->
-                                        androidx.compose.runtime.LaunchedEffect(state.selectedSeasonIndex, ep.number) {
-                                            onEpisodeVisible(ep.number)
+                                    if (isEpisodeGridMode) {
+                                        val gridCols = if (isWide) 9 else 6
+                                        val episodeGridRows = displayedEpisodes.chunked(gridCols)
+                                        items(
+                                            items = episodeGridRows,
+                                            key = { row ->
+                                                "detail_ep_grid_${state.selectedSeasonIndex}_${row.firstOrNull()?.number ?: 0}"
+                                            },
+                                            contentType = { "episode_grid_row" },
+                                        ) { rowEpisodes ->
+                                            KurosawEpisodeGridRow(
+                                                episodes = rowEpisodes,
+                                                columnCount = gridCols,
+                                                selectedEpisodeNumber = state.selectedEpisodeNumber,
+                                                streamingEpisodeNumber = state.autoStreamingEpisode,
+                                                onEpisodeVisible = onEpisodeVisible,
+                                                onClickEpisode = onClickEpisode,
+                                            )
                                         }
-                                        KurosawEpisodeRowCard(
-                                            episode = ep,
-                                            anime = anime,
-                                            seasonNumber = state.selectedSeason?.seasonNumber ?: 1,
-                                            isSelected = ep.number == state.selectedEpisodeNumber,
-                                            isStreaming = state.autoStreamingEpisode == ep.number,
-                                            anyStreaming = state.autoStreamingEpisode != null,
-                                            onClick = { onClickEpisode(ep.number) },
-                                        )
+                                    } else {
+                                        items(
+                                            items = displayedEpisodes,
+                                            key = { "detail_ep_${state.selectedSeasonIndex}_${it.number}" },
+                                            contentType = { "episode_row" },
+                                        ) { ep ->
+                                            androidx.compose.runtime.LaunchedEffect(
+                                                state.selectedSeasonIndex,
+                                                ep.number,
+                                            ) {
+                                                onEpisodeVisible(ep.number)
+                                            }
+                                            KurosawEpisodeRowCard(
+                                                episode = ep,
+                                                anime = anime,
+                                                seasonNumber = state.selectedSeason?.seasonNumber ?: 1,
+                                                isSelected = ep.number == state.selectedEpisodeNumber,
+                                                isStreaming = state.autoStreamingEpisode == ep.number,
+                                                anyStreaming = state.autoStreamingEpisode != null,
+                                                onClick = { onClickEpisode(ep.number) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -630,12 +667,12 @@ private fun KurosawDetailHeader(
 
     val canShowLogo = logoUrl != null && logoReady && !logoFailed
     val showingLogo = canShowLogo && !showTextTitle
-    val logoAlpha by animateFloatAsState(
+    val logoAlphaState = animateFloatAsState(
         targetValue = if (showingLogo) 1f else 0f,
         animationSpec = tween(durationMillis = 240),
         label = "detailLogoFade",
     )
-    val textAlpha by animateFloatAsState(
+    val textAlphaState = animateFloatAsState(
         targetValue = if (!showingLogo) 1f else 0f,
         animationSpec = tween(durationMillis = 240),
         label = "detailTitleFade",
@@ -725,7 +762,7 @@ private fun KurosawDetailHeader(
                         textAlign = TextAlign.Center,
                         maxLines = if (showTextTitle) 3 else 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.alpha(textAlpha),
+                        modifier = Modifier.graphicsLayer { alpha = textAlphaState.value },
                     )
 
                     if (logoUrl != null && !logoFailed) {
@@ -750,7 +787,7 @@ private fun KurosawDetailHeader(
                             modifier = Modifier
                                 .widthIn(max = if (isWide) 300.dp else 235.dp)
                                 .heightIn(min = 42.dp, max = if (isWide) 120.dp else 102.dp)
-                                .alpha(logoAlpha),
+                                .graphicsLayer { alpha = logoAlphaState.value },
                         )
                     }
                 }
@@ -898,7 +935,13 @@ private fun KurosawDetailHeader(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp)
+                    .animateContentSize(
+                        animationSpec = tween(
+                            durationMillis = 260,
+                            easing = FastOutSlowInEasing,
+                        ),
+                    ),
             ) {
                 Text(
                     text = cleanSynopsis,
@@ -1441,9 +1484,11 @@ internal fun DetailTabHeaderItem(
 @Composable
 internal fun EpisodesFilterControlsRow(
     sortNewestFirst: Boolean,
+    isGridMode: Boolean,
     episodeCount: Int,
     isMovie: Boolean,
     onToggleSort: () -> Unit,
+    onToggleGridMode: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -1453,28 +1498,87 @@ internal fun EpisodesFilterControlsRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Surface(
-            onClick = onToggleSort,
             shape = CircleShape,
-            color = Color(0xFF171820),
+            color = Color(0xFF282A30),
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_detail_sort),
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(14.dp),
+                Row(
+                    modifier = Modifier
+                        .clickable(onClick = onToggleSort)
+                        .padding(start = 12.dp, top = 7.dp, end = 10.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_detail_sort),
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    AnimatedContent(
+                        targetState = sortNewestFirst,
+                        transitionSpec = {
+                            (
+                                fadeIn(animationSpec = tween(220)) togetherWith
+                                    fadeOut(animationSpec = tween(180))
+                                ).using(
+                                SizeTransform(clip = false) { _, _ ->
+                                    tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                                },
+                            )
+                        },
+                        label = "episodeSortLabel",
+                    ) { newest ->
+                        Text(
+                            text = if (newest) "Newest" else "Oldest",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(18.dp)
+                        .background(Color.White.copy(alpha = 0.14f)),
                 )
-                Text(
-                    text = if (sortNewestFirst) "Newest" else "Oldest",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+
+                Box(
+                    modifier = Modifier
+                        .clickable(onClick = onToggleGridMode)
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = isGridMode,
+                        transitionSpec = {
+                            (
+                                fadeIn(
+                                    tween(180),
+                                ) + scaleIn(initialScale = 0.82f, animationSpec = tween(180))
+                                ) togetherWith
+                                (fadeOut(tween(150)) + scaleOut(targetScale = 0.82f, animationSpec = tween(150)))
+                        },
+                        label = "episodeViewModeIcon",
+                    ) { grid ->
+                        if (grid) {
+                            EpisodeGridToggleIcon(
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        } else {
+                            EpisodeListBarsIcon(
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1497,6 +1601,114 @@ internal fun EpisodesFilterControlsRow(
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun EpisodeGridToggleIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    androidx.compose.foundation.Canvas(modifier = modifier) {
+        val gap = size.minDimension * 0.12f
+        val cell = (size.minDimension - gap * 2f) / 3f
+        val radius = androidx.compose.ui.geometry.CornerRadius(cell * 0.25f, cell * 0.25f)
+        for (row in 0 until 3) {
+            for (col in 0 until 3) {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(col * (cell + gap), row * (cell + gap)),
+                    size = androidx.compose.ui.geometry.Size(cell, cell),
+                    cornerRadius = radius,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeListBarsIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val barHeight = size.minDimension * 0.16f
+        val gap = (size.minDimension - barHeight * 3f) / 2f
+        val radius = androidx.compose.ui.geometry.CornerRadius(barHeight * 0.5f, barHeight * 0.5f)
+        for (row in 0 until 3) {
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(0f, row * (barHeight + gap)),
+                size = androidx.compose.ui.geometry.Size(size.width, barHeight),
+                cornerRadius = radius,
+            )
+        }
+    }
+}
+
+@Composable
+private fun KurosawEpisodeGridRow(
+    episodes: List<DetailEpisodeUi>,
+    columnCount: Int,
+    selectedEpisodeNumber: Int,
+    streamingEpisodeNumber: Int?,
+    onEpisodeVisible: (Int) -> Unit,
+    onClickEpisode: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (col in 0 until columnCount) {
+            val ep = episodes.getOrNull(col)
+            if (ep != null) {
+                LaunchedEffect(ep.number) {
+                    onEpisodeVisible(ep.number)
+                }
+                val isSelected = ep.number == selectedEpisodeNumber
+                val isStreaming = streamingEpisodeNumber == ep.number
+                val anyStreaming = streamingEpisodeNumber != null
+                Surface(
+                    onClick = { if (!ep.isUnreleased && !anyStreaming) onClickEpisode(ep.number) },
+                    enabled = !ep.isUnreleased && !anyStreaming,
+                    shape = RoundedCornerShape(10.dp),
+                    color = when {
+                        isSelected -> Color(0xFF42454E)
+                        ep.isUnreleased -> Color(0xFF1D1F25)
+                        else -> Color(0xFF33353B)
+                    },
+                    border = if (isSelected) {
+                        BorderStroke(1.2.dp, Color.White.copy(alpha = 0.7f))
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .aspectRatio(1.08f),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isStreaming) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
+                        } else {
+                            Text(
+                                text = ep.number.toString(),
+                                color = if (ep.isUnreleased) Color(0xFF7B8090) else Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
         }
     }
 }
@@ -1988,23 +2200,6 @@ private fun KurosawEpisodeRowCard(
                     )
                 }
 
-                // Top-left Episode badge
-                Surface(
-                    shape = CircleShape,
-                    color = Color(0xBA0C0D11),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp),
-                ) {
-                    Text(
-                        text = "Episode ${episode.number}",
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    )
-                }
-
                 // Center countdown text
                 Text(
                     text = countdownLabel,
@@ -2084,28 +2279,6 @@ private fun KurosawEpisodeRowCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.22f)),
-            )
-
-            // Top-left Episode badge
-            Surface(
-                shape = CircleShape,
-                color = Color(0xBA0C0D11),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp),
-            ) {
-                Text(
-                    text = "Episode ${episode.number}",
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                )
-            }
 
             // Bottom-right duration badge
             episode.durationText?.let { dur ->

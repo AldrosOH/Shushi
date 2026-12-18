@@ -605,8 +605,15 @@ class AnilistSourceStreamHelper(
             if (seasons.isEmpty()) return StreamResolutionResult.OpenAnime(match.anime.id)
 
             val seasonTitles = seasonTarget.searchTitles()
+            val arcTargets = seasonTitles.filter { t ->
+                !Regex("^.*\\bseason\\s*\\d+$", RegexOption.IGNORE_CASE).matches(normalizeTitle(t))
+            }
             val matchedChild = seasons.firstOrNull { child ->
-                scoreRawTitles(child.anime.title, seasonTitles) >= 60
+                val childSeason = extractExplicitSeasonNumber(child.anime.title)
+                val arcScore = if (seasonNumber > 1) scoreRawTitles(child.anime.title, arcTargets) else 0
+                val seasonMismatch =
+                    childSeason != null && childSeason != seasonNumber && (seasonNumber == 1 || arcScore < 60)
+                !seasonMismatch && scoreRawTitles(child.anime.title, seasonTitles) >= 60
             } ?: seasons.firstOrNull { child ->
                 child.anime.seasonNumber.toInt() == seasonNumber
             } ?: seasons.getOrNull(seasonNumber - 1)
@@ -812,53 +819,17 @@ class AnilistSourceStreamHelper(
         targetAnimeId: Int,
         rootAnimeId: Int?,
     ): SeasonMatchScore {
-        val normCandidate = normalizeTitle(candidateTitle)
-        if (normCandidate.isBlank()) return SeasonMatchScore(0, false)
-
-        if (seasonNumber > 1) {
-            val arcSpecificScore = scoreArcSuffix(candidateTitle, seasonTargets, rootNorms)
-            // Only reject on season-number mismatch if the candidate doesn't explicitly match this arc's unique name
-            if (arcSpecificScore < 60) {
-                val candSeason = extractExplicitSeasonNumber(candidateTitle)
-                if (candSeason != null && candSeason != seasonNumber) {
-                    return SeasonMatchScore(0, false)
-                }
-            }
-
-            // If candidate exactly equals the root Season 1 title without any season/arc suffix, mark as base fallback
-            if (normCandidate in rootNorms && targetAnimeId != rootAnimeId) {
-                val seasonNorms = seasonTargets.map(::normalizeTitle).toSet()
-                if (normCandidate !in seasonNorms ||
-                    seasonTargets.firstOrNull()?.let(::normalizeTitle) != normCandidate
-                ) {
-                    return SeasonMatchScore(score = 25, isBaseOnlyMatch = true)
-                }
-            }
-        }
-
-        val score = scoreRawTitles(candidateTitle, seasonTargets)
-        return SeasonMatchScore(score = score, isBaseOnlyMatch = false)
+        return scoreSeasonAwareCandidate(
+            candidateTitle = candidateTitle,
+            seasonTargets = seasonTargets,
+            rootNorms = rootNorms,
+            seasonNumber = seasonNumber,
+            targetAnimeId = targetAnimeId,
+            rootAnimeId = rootAnimeId,
+        )
     }
 
-    private fun scoreArcSuffix(
-        candidateTitle: String,
-        seasonTargets: List<String>,
-        rootNorms: Set<String>,
-    ): Int {
-        val arcTargets = seasonTargets.filter { target ->
-            val normTarget = normalizeTitle(target)
-            normTarget !in rootNorms &&
-                !Regex("^.*\\bseason\\s*\\d+$", RegexOption.IGNORE_CASE).matches(normTarget)
-        }
-        if (arcTargets.isEmpty()) return 0
-        return scoreRawTitles(candidateTitle, arcTargets)
-    }
-
-    private fun extractExplicitSeasonNumber(title: String): Int? {
-        val regex = Regex("\\b(?:season|s)\\s*(\\d+)\\b|\\b(\\d+)(?:st|nd|rd|th)\\s+season\\b", RegexOption.IGNORE_CASE)
-        val match = regex.find(title) ?: return null
-        return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
-    }
+    private fun extractExplicitSeasonNumber(title: String): Int? = extractSeasonNumberFromTitle(title)
 
     private fun episodeNameMatchesSeason(epName: String, seasonNumber: Int, episodeNumber: Int): Boolean {
         val regex = Regex("(?:s|season\\s*)0*$seasonNumber\\D+0*$episodeNumber\\b", RegexOption.IGNORE_CASE)
@@ -947,7 +918,7 @@ class AnilistSourceStreamHelper(
         return scoreAnimeTitleSimilarity(candidateTitle, targets)
     }
 
-    private data class SeasonMatchScore(
+    internal data class SeasonMatchScore(
         val score: Int,
         val isBaseOnlyMatch: Boolean,
     )
@@ -1025,4 +996,85 @@ internal fun scoreAnimeTitleSimilarity(candidateTitle: String, targets: List<Str
         if (score > best) best = score
     }
     return best
+}
+
+private val EXPLICIT_SEASON_REGEX = Regex(
+    "\\b(?:season|s)\\s*(\\d+)\\b|\\b(\\d+)(?:st|nd|rd|th)\\s+season\\b",
+    RegexOption.IGNORE_CASE,
+)
+private val TRAILING_SEQUEL_DIGIT_REGEX = Regex("\\s+([2-9])(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$")
+private val EXPLICIT_PART_COUR_REGEX = Regex("\\b(?:part|cour)\\s*([2-9]\\d*)\\b", RegexOption.IGNORE_CASE)
+
+internal fun extractSeasonNumberFromTitle(title: String): Int? {
+    val match = EXPLICIT_SEASON_REGEX.find(title) ?: return null
+    return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
+}
+
+internal fun scoreSeasonAwareCandidate(
+    candidateTitle: String,
+    seasonTargets: List<String>,
+    rootNorms: Set<String>,
+    seasonNumber: Int,
+    targetAnimeId: Int = 0,
+    rootAnimeId: Int? = null,
+): AnilistSourceStreamHelper.SeasonMatchScore {
+    val normCandidate = normalizeAnimeTitle(candidateTitle)
+    if (normCandidate.isBlank()) return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+
+    val arcTargets = if (seasonNumber > 1) {
+        seasonTargets.filter { target ->
+            val normTarget = normalizeAnimeTitle(target)
+            normTarget !in rootNorms &&
+                !Regex("^.*\\bseason\\s*\\d+$", RegexOption.IGNORE_CASE).matches(normTarget)
+        }
+    } else {
+        emptyList()
+    }
+    val arcSpecificScore = if (arcTargets.isNotEmpty()) {
+        scoreAnimeTitleSimilarity(candidateTitle, arcTargets)
+    } else {
+        0
+    }
+
+    val candSeason = extractSeasonNumberFromTitle(candidateTitle)
+    if (candSeason != null && candSeason != seasonNumber && (seasonNumber == 1 || arcSpecificScore < 60)) {
+        return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+    }
+
+    if (seasonNumber == 1) {
+        val trailingDigit = TRAILING_SEQUEL_DIGIT_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (trailingDigit != null && trailingDigit > 1) {
+            val targetHasSameTrailingDigit = seasonTargets.any { target ->
+                TRAILING_SEQUEL_DIGIT_REGEX.find(
+                    normalizeAnimeTitle(target),
+                )?.groupValues?.getOrNull(1)?.toIntOrNull() ==
+                    trailingDigit
+            }
+            if (!targetHasSameTrailingDigit) {
+                return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+            }
+        }
+        val candPart = EXPLICIT_PART_COUR_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (candPart != null && candPart > 1) {
+            val targetHasSamePart = seasonTargets.any { target ->
+                EXPLICIT_PART_COUR_REGEX.find(normalizeAnimeTitle(target))?.groupValues?.getOrNull(1)?.toIntOrNull() ==
+                    candPart
+            }
+            if (!targetHasSamePart) {
+                return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+            }
+        }
+    }
+
+    if (seasonNumber > 1 && normCandidate in rootNorms && targetAnimeId != rootAnimeId) {
+        val seasonNorms = seasonTargets.map(::normalizeAnimeTitle).toSet()
+        if (normCandidate !in seasonNorms ||
+            seasonTargets.firstOrNull()?.let(::normalizeAnimeTitle) != normCandidate
+        ) {
+            return AnilistSourceStreamHelper.SeasonMatchScore(score = 25, isBaseOnlyMatch = true)
+        }
+    }
+
+    val score = scoreAnimeTitleSimilarity(candidateTitle, seasonTargets)
+    return AnilistSourceStreamHelper.SeasonMatchScore(score = score, isBaseOnlyMatch = false)
 }

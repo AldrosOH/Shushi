@@ -380,6 +380,7 @@ class AnilistDiscoveryRepository(
     private val anipmInFlight = ConcurrentHashMap<Int, CompletableDeferred<AnipmArtResult?>>()
     private val imdbIdCache = ConcurrentHashMap<Int, String>()
     private val detailBannerCache = ConcurrentHashMap<Int, String>()
+    private val seasonBannerCache = ConcurrentHashMap<Int, String>()
     private val knownAnimeMetaCache = ConcurrentHashMap<Int, HomeAnilistAnime>()
     private val jikanPosterCache = ConcurrentHashMap<Int, String>()
     private val tvMazePosterCache = ConcurrentHashMap<Int, String>()
@@ -943,6 +944,37 @@ class AnilistDiscoveryRepository(
             detailBannerCache[anime.id] = finalBanner
         }
         finalBanner
+    }
+
+    /**
+     * Resolves a season-specific banner for Season 2+ selections without overwriting them
+     * with show-level TVDB/TVMaze backdrops shared across all seasons.
+     */
+    suspend fun getSeasonBannerUrl(
+        anime: HomeAnilistAnime,
+        isRootSeason: Boolean,
+    ): String? = withContext(Dispatchers.IO) {
+        if (isRootSeason) {
+            return@withContext getDetailBannerUrl(anime = anime, forceRefresh = false)
+        }
+        seasonBannerCache[anime.id]?.let { return@withContext it }
+        rememberAnimeMeta(anime)
+
+        val anipmArt = fetchAnipmArt(
+            anilistId = anime.id,
+            idMal = anime.idMal,
+            anime = anime,
+            forceRefresh = false,
+        )
+        val seasonBanner = anipmArt?.backdropUrl
+            ?: anime.bannerImage?.takeIf { it.isNotBlank() }
+            ?: anime.coverImage?.takeIf { it.isNotBlank() }
+            ?: getDetailBannerUrl(anime = anime, forceRefresh = false)
+
+        if (!seasonBanner.isNullOrBlank()) {
+            seasonBannerCache[anime.id] = seasonBanner
+        }
+        seasonBanner
     }
 
     private suspend fun fetchTvMazeBackdrop(

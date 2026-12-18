@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import eu.kanade.presentation.util.clickableWithDetailOrigin
 import eu.kanade.tachiyomi.data.coil.HomeImageRequests
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import kotlinx.coroutines.delay
@@ -164,7 +165,7 @@ internal fun KurosawPosterCard(
             .clip(KurosawCardShape)
             .background(KurosawSurfaceBg)
             .border(1.dp, KurosawCardBorderColor, KurosawCardShape)
-            .clickable(onClick = onClick),
+            .clickableWithDetailOrigin(onClick = onClick),
     ) {
         PosterCardAsyncImage(
             primaryUrl = primaryUrl,

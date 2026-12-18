@@ -1043,14 +1043,64 @@ internal data class ContinueHistoryGroup(
     val relatedAnimeIds: List<Long>,
 )
 
+private val CONTINUE_SERIES_SEASON_REGEX = Regex(
+    "\\b(?:season|s)\\s*\\d+\\b|\\b\\d+(?:st|nd|rd|th)\\s+season\\b|\\b(?:part|cour)\\s*\\d+\\b",
+    RegexOption.IGNORE_CASE,
+)
+private val CONTINUE_TRAILING_SEQUEL_NUM_REGEX = Regex("\\s+(?:[2-9]|ii|iii|iv|v)$")
+private val CONTINUE_WHITESPACE_REGEX = Regex("\\s+")
+
+internal fun canonicalSeriesContinueKey(raw: String): String {
+    val base = canonicalContinueTitleKey(raw)
+    if (base.isEmpty()) return ""
+    return base
+        .replace(CONTINUE_SERIES_SEASON_REGEX, " ")
+        .replace(CONTINUE_TRAILING_SEQUEL_NUM_REGEX, "")
+        .replace(CONTINUE_WHITESPACE_REGEX, " ")
+        .trim()
+        .ifEmpty { base }
+}
+
+private fun titleColonSegments(raw: String): List<String> {
+    return raw.split(':', '–', '-')
+        .map { canonicalSeriesContinueKey(it) }
+        .filter { it.isNotBlank() && it.contains(' ') }
+}
+
 internal fun deduplicateHistoryByNormalizedTitle(
     historyList: List<HistoryWithRelations>,
 ): List<ContinueHistoryGroup> {
     if (historyList.isEmpty()) return emptyList()
     val sorted = historyList.sortedByDescending { it.seenAt?.toEpochMilliseconds() ?: 0L }
+
+    // First compute per-entry series keys (without season/part numbers), then unify multi-season
+    // arc subtitles under their shared multi-word base series key (e.g. "Demon Slayer: Kimetsu no Yaiba"
+    // + "Demon Slayer: Kimetsu no Yaiba Entertainment District Arc").
+    val baseKeys = sorted.map { entry ->
+        canonicalSeriesContinueKey(entry.title).ifBlank { entry.title.lowercase().trim() }
+    }
+    val multiWordBases = baseKeys
+        .filter { it.contains(' ') }
+        .distinct()
+        .sortedBy { it.length }
+
+    fun resolveUnifiedKey(index: Int): String {
+        val rawKey = baseKeys[index]
+        val segments = titleColonSegments(sorted[index].title)
+        for (candidateBase in multiWordBases) {
+            if (rawKey == candidateBase ||
+                rawKey.startsWith("$candidateBase ") ||
+                segments.any { it == candidateBase }
+            ) {
+                return candidateBase
+            }
+        }
+        return rawKey
+    }
+
     val grouped = linkedMapOf<String, MutableList<HistoryWithRelations>>()
-    for (entry in sorted) {
-        val key = canonicalContinueTitleKey(entry.title).ifBlank { entry.title.lowercase().trim() }
+    sorted.forEachIndexed { idx, entry ->
+        val key = resolveUnifiedKey(idx)
         grouped.getOrPut(key) { mutableListOf() }.add(entry)
     }
     return grouped.map { (key, entries) ->

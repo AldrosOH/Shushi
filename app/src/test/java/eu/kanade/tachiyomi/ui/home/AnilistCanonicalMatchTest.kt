@@ -71,4 +71,37 @@ class AnilistCanonicalMatchTest {
         assertTrue(scoreAnimeTitleSimilarity("Attack on Titan", blueBoxTargets) == 0)
         assertTrue(scoreAnimeTitleSimilarity("Attack on Titan Season 2", blueBoxTargets) == 0)
     }
+
+    @Test
+    fun seasonOneRejectsSeasonTwoVariantsForBlueBox() {
+        val blueBoxTargets = listOf("Blue Box", "Ao no Hako")
+        val rootNorms = setOf("blue box", "ao no hako")
+
+        assertEquals(100, scoreSeasonAwareCandidate("Blue Box", blueBoxTargets, rootNorms, seasonNumber = 1).score)
+        assertEquals(
+            100,
+            scoreSeasonAwareCandidate("Blue Box (Dub)", blueBoxTargets, rootNorms, seasonNumber = 1).score,
+        )
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Blue Box Season 2", blueBoxTargets, rootNorms, seasonNumber = 1).score,
+        )
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Blue Box 2nd Season", blueBoxTargets, rootNorms, seasonNumber = 1).score,
+        )
+        assertEquals(0, scoreSeasonAwareCandidate("Blue Box S2", blueBoxTargets, rootNorms, seasonNumber = 1).score)
+        assertEquals(0, scoreSeasonAwareCandidate("Blue Box Part 2", blueBoxTargets, rootNorms, seasonNumber = 1).score)
+        assertEquals(0, scoreSeasonAwareCandidate("Blue Box 2", blueBoxTargets, rootNorms, seasonNumber = 1).score)
+
+        val season2Targets = listOf("Blue Box Season 2", "Ao no Hako Season 2")
+        assertEquals(
+            100,
+            scoreSeasonAwareCandidate("Blue Box Season 2", season2Targets, rootNorms, seasonNumber = 2).score,
+        )
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Blue Box Season 1", season2Targets, rootNorms, seasonNumber = 2).score,
+        )
+    }
 }

@@ -47,15 +47,30 @@ class ReleaseServiceImpl(
     }
 
     private fun getDownloadLink(release: GithubRelease, isFoss: Boolean): String? {
-        val map = release.assets.associate { asset ->
-            BUILD_TYPES.find { "-$it" in asset.name } to asset.downloadLink
+        val apkAssets = release.assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+        if (apkAssets.isEmpty()) return null
+
+        val releaseApks = apkAssets.filterNot { it.name.contains("debug", ignoreCase = true) }
+            .ifEmpty { apkAssets }
+
+        if (isFoss) {
+            return releaseApks.firstOrNull { it.name.contains("-$FOSS", ignoreCase = true) }?.downloadLink
         }
 
-        return if (!isFoss) {
-            map[Build.SUPPORTED_ABIS[0]] ?: map[null]
-        } else {
-            map[FOSS]
+        // Prefer exact device/app architecture in SUPPORTED_ABIS order, avoiding universal unless no arch APK exists.
+        for (abi in Build.SUPPORTED_ABIS) {
+            val archMatch = releaseApks.firstOrNull { asset ->
+                asset.name.contains(abi, ignoreCase = true)
+            }
+            if (archMatch != null) return archMatch.downloadLink
         }
+
+        return releaseApks.firstOrNull { asset ->
+            asset.name.contains("universal", ignoreCase = true)
+        }?.downloadLink
+            ?: releaseApks.firstOrNull { asset ->
+                BUILD_TYPES.none { abi -> asset.name.contains(abi, ignoreCase = true) }
+            }?.downloadLink
     }
 
     companion object {

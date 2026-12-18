@@ -45,10 +45,8 @@ import mihon.icons.materialsymbols.automirroredrounded.Label
 import mihon.icons.materialsymbols.rounded.CloudOff
 import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Eyeglasses2
-import mihon.icons.materialsymbols.rounded.History
 import mihon.icons.materialsymbols.rounded.Info
 import mihon.icons.materialsymbols.rounded.KeyboardArrowRight
-import mihon.icons.materialsymbols.rounded.QueryStats
 import mihon.icons.materialsymbols.rounded.Settings
 import mihon.icons.materialsymbols.rounded.Storage
 import mihon.icons.materialsymbols.rounded.TravelExplore
@@ -75,10 +73,8 @@ fun MoreScreen(
     onIncognitoModeChange: (Boolean) -> Unit,
     extensionUpdatesCount: Int,
     onClickBrowse: () -> Unit,
-    onClickHistory: () -> Unit,
     onClickDownloadQueue: () -> Unit,
     onClickCategories: () -> Unit,
-    onClickStats: () -> Unit,
     onClickDataAndStorage: () -> Unit,
     // AY -->
     onClickPlayerSettings: () -> Unit,
@@ -166,12 +162,6 @@ fun MoreScreen(
                     )
                     MoreGroupDivider()
                     MoreNavigationRow(
-                        title = stringResource(MR.strings.history),
-                        icon = MaterialSymbols.Rounded.History,
-                        onClick = onClickHistory,
-                    )
-                    MoreGroupDivider()
-                    MoreNavigationRow(
                         title = stringResource(MR.strings.label_download_queue),
                         subtitle = downloadSubtitle,
                         icon = MaterialSymbols.Rounded.Download,
@@ -182,12 +172,6 @@ fun MoreScreen(
                         title = stringResource(MR.strings.categories),
                         icon = MaterialSymbols.AutoMirroredRounded.Label,
                         onClick = onClickCategories,
-                    )
-                    MoreGroupDivider()
-                    MoreNavigationRow(
-                        title = stringResource(MR.strings.label_stats),
-                        icon = MaterialSymbols.Rounded.QueryStats,
-                        onClick = onClickStats,
                     )
                     MoreGroupDivider()
                     MoreNavigationRow(

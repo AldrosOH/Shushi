@@ -96,6 +96,7 @@ import eu.kanade.presentation.components.IndexingBannerBackgroundColor
 import eu.kanade.presentation.home.ExpandedSpotifyThemePlayerDialog
 import eu.kanade.presentation.home.FloatingThemeMiniPlayerButton
 import eu.kanade.presentation.more.AppMigratingScreen
+import eu.kanade.presentation.more.AppUpdateDialog
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionStoresScreen
 import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
 import eu.kanade.presentation.util.AssistContentScreen
@@ -108,6 +109,7 @@ import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.music.AnimeThemePlaybackManager
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
+import eu.kanade.tachiyomi.data.updater.AppUpdateNotifier
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.ui.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
@@ -151,6 +153,7 @@ import mihon.icons.materialsymbols.rounded.ReleaseAlert
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.release.interactor.GetApplicationRelease
+import tachiyomi.domain.release.model.Release
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -166,6 +169,7 @@ import androidx.compose.ui.graphics.Color as ComposeColor
 class MainActivity : BaseActivity() {
 
     private val graph: AppGraph by lazy { metroGraph() }
+    private val pendingUpdateRelease = MutableStateFlow<Release?>(null)
 
     @Inject private lateinit var preferences: BasePreferences
 
@@ -286,6 +290,20 @@ class MainActivity : BaseActivity() {
                     (navigator.lastItem as? BrowseSourceScreen)?.sourceId
                         .let(getIncognitoState::subscribe)
                         .collectLatest { incognito = it }
+                }
+
+                val activeUpdateRelease by pendingUpdateRelease.collectAsState()
+
+                activeUpdateRelease?.let { release ->
+                    AppUpdateDialog(
+                        release = release,
+                        onDismiss = { pendingUpdateRelease.value = null },
+                        onUpdateLater = {
+                            preferences.skippedAppUpdate.set(release.version)
+                            pendingUpdateRelease.value = null
+                            toast("You can update anytime in More > About")
+                        },
+                    )
                 }
 
                 val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal)
@@ -452,6 +470,12 @@ class MainActivity : BaseActivity() {
 
         // App updates
         LaunchedEffect(Unit) {
+            withContext(Dispatchers.IO) {
+                listOfNotNull(externalCacheDir, cacheDir).forEach { dir ->
+                    java.io.File(dir, "shushi-update.apk").takeIf { it.exists() }?.delete()
+                    java.io.File(dir, "update.apk").takeIf { it.exists() }?.delete()
+                }
+            }
             if (!updaterEnabled) return@LaunchedEffect
             var lastCheck: Long? = null
             // The app can stay open for days now, so a cold start alone rarely checks.
@@ -464,18 +488,14 @@ class MainActivity : BaseActivity() {
                     lastCheck = SystemClock.elapsedRealtime()
                     try {
                         val result = context.appGraph.updateChecker.checkForUpdate()
-                        if (
-                            result is GetApplicationRelease.Result.NewUpdate &&
-                            result.release.version != preferences.skippedAppUpdate.get() &&
-                            navigator.items.none { it is NewUpdateScreen }
-                        ) {
-                            val updateScreen = NewUpdateScreen(
-                                versionName = result.release.version,
-                                changelogInfo = result.release.info,
-                                releaseLink = result.release.releaseLink,
-                                downloadLink = result.release.downloadLink,
-                            )
-                            navigator.push(updateScreen)
+                        if (result is GetApplicationRelease.Result.NewUpdate) {
+                            AppUpdateNotifier.showUpdateAvailable(this@MainActivity, result.release)
+                            if (
+                                result.release.version != preferences.skippedAppUpdate.get() &&
+                                pendingUpdateRelease.value == null
+                            ) {
+                                pendingUpdateRelease.value = result.release
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e

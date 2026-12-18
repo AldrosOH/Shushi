@@ -5,11 +5,13 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.geometry.Rect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
 import eu.kanade.presentation.home.AnilistAnimeDetailPage
+import eu.kanade.presentation.util.AnimeDetailOriginTracker
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.ui.anime.AnimeScreen
@@ -19,6 +21,7 @@ import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
 class AnilistAnimeDetailScreen(
     private val anilistId: Int,
     @Transient private val initialAnime: HomeAnilistAnime? = null,
+    @Transient val originBounds: Rect? = AnimeDetailOriginTracker.consumeOrigin(),
 ) : Screen() {
 
     constructor(anime: HomeAnilistAnime) : this(anilistId = anime.id, initialAnime = anime)

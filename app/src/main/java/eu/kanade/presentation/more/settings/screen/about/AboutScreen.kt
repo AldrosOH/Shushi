@@ -5,15 +5,18 @@ import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +31,7 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.presentation.components.AppBar
+import eu.kanade.presentation.more.AppUpdateDialog
 import eu.kanade.presentation.more.LogoHeader
 import eu.kanade.presentation.more.settings.widget.TextPreferenceWidget
 import eu.kanade.presentation.util.LocalBackPress
@@ -50,6 +54,7 @@ import logcat.LogPriority
 import mihon.app.di.appGraph
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.release.interactor.GetApplicationRelease
+import tachiyomi.domain.release.model.Release
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.animiru.AMMR
 import tachiyomi.presentation.core.components.ScrollbarLazyColumn
@@ -69,8 +74,22 @@ object AboutScreen : Screen() {
         val handleBack = LocalBackPress.current
         val navigator = LocalNavigator.currentOrThrow
         var isCheckingUpdates by remember { mutableStateOf(false) }
+        var availableUpdate by remember { mutableStateOf<Release?>(null) }
+        var activeUpdateDialogRelease by remember { mutableStateOf<Release?>(null) }
         val crashLogUtil = remember { context.appGraph.crashLogUtil }
         val is24HourSystem = rememberIs24HourSystem()
+
+        activeUpdateDialogRelease?.let { release ->
+            AppUpdateDialog(
+                release = release,
+                onDismiss = { activeUpdateDialogRelease = null },
+                onUpdateLater = {
+                    context.appGraph.basePreferences.skippedAppUpdate.set(release.version)
+                    activeUpdateDialogRelease = null
+                    context.toast("You can update anytime in More > About")
+                },
+            )
+        }
 
         Scaffold(
             topBar = { scrollBehavior ->
@@ -99,14 +118,50 @@ object AboutScreen : Screen() {
                             .padding(horizontal = 16.dp),
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
+                            val versionSubtitle = when {
+                                isCheckingUpdates -> "Checking for updates..."
+                                availableUpdate != null -> "Update available: ${availableUpdate!!.version}"
+                                else -> remember(is24HourSystem) { getVersionName(withBuildDate = true) }
+                            }
                             TextPreferenceWidget(
                                 title = stringResource(MR.strings.version),
-                                // Keyed on the system 12/24h setting, which can change while the app is backgrounded.
-                                // Date/time prefs only change in Appearance, which recreates this screen on return.
-                                subtitle = remember(is24HourSystem) { getVersionName(withBuildDate = true) },
+                                subtitle = versionSubtitle,
+                                widget = {
+                                    when {
+                                        isCheckingUpdates -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(24.dp),
+                                                strokeWidth = 2.5.dp,
+                                            )
+                                        }
+                                        availableUpdate != null -> {
+                                            Button(
+                                                onClick = { activeUpdateDialogRelease = availableUpdate },
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            ) {
+                                                Text("Update now")
+                                            }
+                                        }
+                                    }
+                                },
                                 onPreferenceClick = {
-                                    val deviceInfo = crashLogUtil.getDebugInfo()
-                                    context.copyToClipboard("Debug information", deviceInfo)
+                                    val found = availableUpdate
+                                    if (found != null) {
+                                        activeUpdateDialogRelease = found
+                                    } else if (!isCheckingUpdates) {
+                                        scope.launch {
+                                            isCheckingUpdates = true
+                                            checkVersion(
+                                                context = context,
+                                                onAvailableUpdate = { result ->
+                                                    availableUpdate = result.release
+                                                },
+                                                onFinish = {
+                                                    isCheckingUpdates = false
+                                                },
+                                            )
+                                        }
+                                    }
                                 },
                             )
 
@@ -150,13 +205,8 @@ object AboutScreen : Screen() {
                                                 checkVersion(
                                                     context = context,
                                                     onAvailableUpdate = { result ->
-                                                        val updateScreen = NewUpdateScreen(
-                                                            versionName = result.release.version,
-                                                            changelogInfo = result.release.info,
-                                                            releaseLink = result.release.releaseLink,
-                                                            downloadLink = result.release.downloadLink,
-                                                        )
-                                                        navigator.push(updateScreen)
+                                                        availableUpdate = result.release
+                                                        activeUpdateDialogRelease = result.release
                                                     },
                                                     onFinish = {
                                                         isCheckingUpdates = false

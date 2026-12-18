@@ -75,10 +75,12 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -90,6 +92,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import eu.kanade.presentation.util.clickableWithDetailOrigin
 import eu.kanade.tachiyomi.data.coil.HomeImageRequests
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopGenre
@@ -659,7 +662,10 @@ private fun AppleTvHeroCarousel(
         if (slides.size > 1) {
             HeroPagerDots(
                 pageCount = slides.size,
-                currentPageProvider = { pagerState.currentPage },
+                currentPageFractionProvider = {
+                    (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                        .coerceIn(0f, (slides.size - 1).coerceAtLeast(0).toFloat())
+                },
                 onSelectPage = { idx ->
                     scope.launch { pagerState.animateScrollToPage(idx) }
                 },
@@ -674,26 +680,45 @@ private fun AppleTvHeroCarousel(
 @Composable
 private fun HeroPagerDots(
     pageCount: Int,
-    currentPageProvider: () -> Int,
+    currentPageFractionProvider: () -> Float,
     onSelectPage: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val currentPage = currentPageProvider()
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (idx in 0 until pageCount) {
-            val active = idx == currentPage
             Box(
                 modifier = Modifier
                     .height(6.dp)
-                    .width(if (active) 22.dp else 6.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (active) Color.White.copy(alpha = 0.90f) else Color.White.copy(alpha = 0.34f),
-                    )
+                    .layout { measurable, constraints ->
+                        val fraction = currentPageFractionProvider()
+                        val distance = kotlin.math.abs(fraction - idx).coerceIn(0f, 1f)
+                        val progress = 1f - distance
+                        val widthPx = androidx.compose.ui.util.lerp(
+                            6.dp.toPx(),
+                            22.dp.toPx(),
+                            progress,
+                        ).toInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(
+                            constraints.copy(minWidth = widthPx, maxWidth = widthPx),
+                        )
+                        layout(placeable.width, placeable.height) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
+                    .drawBehind {
+                        val fraction = currentPageFractionProvider()
+                        val distance = kotlin.math.abs(fraction - idx).coerceIn(0f, 1f)
+                        val progress = 1f - distance
+                        val dotAlpha = androidx.compose.ui.util.lerp(0.34f, 0.90f, progress)
+                        drawRoundRect(
+                            color = Color.White.copy(alpha = dotAlpha),
+                            cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                        )
+                    }
                     .clickable { onSelectPage(idx) },
             )
         }
@@ -737,7 +762,7 @@ private fun AppleTvHeroSlide(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clickable(onClick = onClick),
+            .clickableWithDetailOrigin(onClick = onClick),
     ) {
         val underlayUrl = committedUnderlayUrl
         val hasFallbackUnderlay = underlayUrl != null && imageUrl != underlayUrl
@@ -1050,7 +1075,7 @@ private fun ContinueWatchingCard(
             .clip(cardShape)
             .background(KurosawCardBg)
             .border(1.dp, Color.White.copy(alpha = 0.08f), cardShape)
-            .clickable(onClick = onClick),
+            .clickableWithDetailOrigin(onClick = onClick),
     ) {
         AsyncImage(
             model = imageRequest,
@@ -1176,7 +1201,7 @@ private fun GenreRankingPosterCard(
             .clip(cardShape)
             .background(KurosawCardBg)
             .border(1.dp, Color.White.copy(alpha = 0.08f), cardShape)
-            .clickable(onClick = onClick),
+            .clickableWithDetailOrigin(onClick = onClick),
     ) {
         PosterCardAsyncImage(
             primaryUrl = primaryUrl,
