@@ -302,6 +302,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            updateDiscordRPC(exitingPlayer = true)
+        }
         viewModel.player.release()
         viewModel.stopHttpServer()
 

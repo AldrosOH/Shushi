@@ -60,6 +60,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -95,6 +96,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -110,6 +112,7 @@ import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
 import eu.kanade.tachiyomi.data.track.anilist.AnilistRelationEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistTrailer
+import eu.kanade.tachiyomi.data.track.anilist.AnimeArc
 import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.ui.home.AnilistDetailUiState
@@ -129,6 +132,8 @@ import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Favorite
 import mihon.icons.materialsymbols.rounded.Info
+import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
+import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import mihon.icons.materialsymbols.rounded.MusicNote
 import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.rounded.Share
@@ -159,6 +164,7 @@ fun AnilistAnimeDetailPage(
     onRetry: () -> Unit,
     onSelectTab: (DetailTab) -> Unit,
     onSelectSeason: (Int) -> Unit,
+    onSelectArc: (Int?) -> Unit = {},
     onSelectMusicSeason: (Int?) -> Unit = {},
     onEpisodeVisible: (Int) -> Unit = {},
     onResolveMusicVideoUrl: suspend (AnimeThemeSong) -> String? = { null },
@@ -293,12 +299,25 @@ fun AnilistAnimeDetailPage(
                     var sortNewestFirst by remember(anime.id) { mutableStateOf(false) }
                     var isEpisodeGridMode by remember(anime.id) { mutableStateOf(false) }
                     var episodeSearchQuery by remember(anime.id, state.selectedSeasonIndex) { mutableStateOf("") }
-                    val displayedEpisodes = remember(state.episodes, sortNewestFirst, episodeSearchQuery) {
-                        val q = episodeSearchQuery.trim()
-                        val filtered = if (q.isEmpty()) {
+                    val selectedArc = state.selectedArcIndex?.let { state.arcs.getOrNull(it) }
+                    val displayedEpisodes = remember(
+                        state.episodes,
+                        selectedArc,
+                        sortNewestFirst,
+                        episodeSearchQuery,
+                    ) {
+                        val arcFiltered = if (selectedArc == null) {
                             state.episodes
                         } else {
                             state.episodes.filter { ep ->
+                                ep.number in selectedArc.startEpisode..selectedArc.endEpisode
+                            }
+                        }
+                        val q = episodeSearchQuery.trim()
+                        val filtered = if (q.isEmpty()) {
+                            arcFiltered
+                        } else {
+                            arcFiltered.filter { ep ->
                                 ep.number.toString().contains(q, ignoreCase = true) ||
                                     ep.title.contains(q, ignoreCase = true)
                             }
@@ -411,6 +430,9 @@ fun AnilistAnimeDetailPage(
                                             isGridMode = isEpisodeGridMode,
                                             episodeCount = displayedEpisodes.size,
                                             isMovie = anime.format == "MOVIE",
+                                            arcs = state.arcs,
+                                            selectedArcIndex = state.selectedArcIndex,
+                                            onSelectArc = onSelectArc,
                                             onToggleSort = { sortNewestFirst = !sortNewestFirst },
                                             onToggleGridMode = { isEpisodeGridMode = !isEpisodeGridMode },
                                         )
@@ -425,14 +447,25 @@ fun AnilistAnimeDetailPage(
                                             },
                                             contentType = { "episode_grid_row" },
                                         ) { rowEpisodes ->
-                                            KurosawEpisodeGridRow(
-                                                episodes = rowEpisodes,
-                                                columnCount = gridCols,
-                                                selectedEpisodeNumber = state.selectedEpisodeNumber,
-                                                streamingEpisodeNumber = state.autoStreamingEpisode,
-                                                onEpisodeVisible = onEpisodeVisible,
-                                                onClickEpisode = onClickEpisode,
-                                            )
+                                            Box(
+                                                modifier = Modifier.animateItem(
+                                                    fadeInSpec = tween(durationMillis = 220),
+                                                    placementSpec = tween(
+                                                        durationMillis = 280,
+                                                        easing = FastOutSlowInEasing,
+                                                    ),
+                                                    fadeOutSpec = tween(durationMillis = 160),
+                                                ),
+                                            ) {
+                                                KurosawEpisodeGridRow(
+                                                    episodes = rowEpisodes,
+                                                    columnCount = gridCols,
+                                                    selectedEpisodeNumber = state.selectedEpisodeNumber,
+                                                    streamingEpisodeNumber = state.autoStreamingEpisode,
+                                                    onEpisodeVisible = onEpisodeVisible,
+                                                    onClickEpisode = onClickEpisode,
+                                                )
+                                            }
                                         }
                                     } else {
                                         items(
@@ -446,15 +479,26 @@ fun AnilistAnimeDetailPage(
                                             ) {
                                                 onEpisodeVisible(ep.number)
                                             }
-                                            KurosawEpisodeRowCard(
-                                                episode = ep,
-                                                anime = anime,
-                                                seasonNumber = state.selectedSeason?.seasonNumber ?: 1,
-                                                isSelected = ep.number == state.selectedEpisodeNumber,
-                                                isStreaming = state.autoStreamingEpisode == ep.number,
-                                                anyStreaming = state.autoStreamingEpisode != null,
-                                                onClick = { onClickEpisode(ep.number) },
-                                            )
+                                            Box(
+                                                modifier = Modifier.animateItem(
+                                                    fadeInSpec = tween(durationMillis = 220),
+                                                    placementSpec = tween(
+                                                        durationMillis = 280,
+                                                        easing = FastOutSlowInEasing,
+                                                    ),
+                                                    fadeOutSpec = tween(durationMillis = 160),
+                                                ),
+                                            ) {
+                                                KurosawEpisodeRowCard(
+                                                    episode = ep,
+                                                    anime = anime,
+                                                    seasonNumber = state.selectedSeason?.seasonNumber ?: 1,
+                                                    isSelected = ep.number == state.selectedEpisodeNumber,
+                                                    isStreaming = state.autoStreamingEpisode == ep.number,
+                                                    anyStreaming = state.autoStreamingEpisode != null,
+                                                    onClick = { onClickEpisode(ep.number) },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1487,12 +1531,16 @@ internal fun EpisodesFilterControlsRow(
     isGridMode: Boolean,
     episodeCount: Int,
     isMovie: Boolean,
+    arcs: List<AnimeArc> = emptyList(),
+    selectedArcIndex: Int? = null,
+    onSelectArc: (Int?) -> Unit = {},
     onToggleSort: () -> Unit,
     onToggleGridMode: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1602,6 +1650,181 @@ internal fun EpisodesFilterControlsRow(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
             )
         }
+
+        if (arcs.isNotEmpty()) {
+            ArcFilterDropdownPill(
+                arcs = arcs,
+                selectedArcIndex = selectedArcIndex,
+                onSelectArc = onSelectArc,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArcFilterDropdownPill(
+    arcs: List<AnimeArc>,
+    selectedArcIndex: Int?,
+    onSelectArc: (Int?) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val selectedArc = selectedArcIndex?.let { arcs.getOrNull(it) }
+    val buttonLabel = selectedArc?.name ?: "All arcs"
+
+    Box {
+        Surface(
+            shape = CircleShape,
+            color = Color(0xFF3E3F42),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {
+                    expanded = !expanded
+                },
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(start = 12.dp, top = 7.dp, end = 10.dp, bottom = 7.dp),
+            ) {
+                ArcBookIcon(
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = buttonLabel,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 150.dp),
+                )
+                Icon(
+                    imageVector = if (expanded) {
+                        MaterialSymbols.Rounded.KeyboardArrowUp
+                    } else {
+                        MaterialSymbols.Rounded.KeyboardArrowDown
+                    },
+                    contentDescription = null,
+                    tint = Color(0xFFE0E2E8),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            offset = DpOffset(0.dp, 6.dp),
+            containerColor = Color(0xFF14151A),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+            tonalElevation = 0.dp,
+            shadowElevation = 12.dp,
+            modifier = Modifier
+                .widthIn(min = 220.dp, max = 300.dp)
+                .heightIn(max = 360.dp),
+        ) {
+            val allSelected = selectedArcIndex == null
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (allSelected) Color(0xFF282A33) else Color.Transparent)
+                    .clickable {
+                        expanded = false
+                        if (!allSelected) onSelectArc(null)
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "All arcs",
+                    color = if (allSelected) Color.White else Color(0xFFA0A4B0),
+                    fontSize = 14.sp,
+                    fontWeight = if (allSelected) FontWeight.SemiBold else FontWeight.Medium,
+                )
+                if (allSelected) {
+                    Icon(
+                        imageVector = MaterialSymbols.Rounded.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            arcs.forEachIndexed { idx, arc ->
+                val isSelected = selectedArcIndex == idx
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) Color(0xFF282A33) else Color.Transparent)
+                        .clickable {
+                            expanded = false
+                            if (!isSelected) onSelectArc(idx)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${arc.name} · ${arc.rangeLabel}",
+                        color = if (isSelected) Color.White else Color(0xFFA0A4B0),
+                        fontSize = 14.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                    )
+                    if (isSelected) {
+                        Icon(
+                            imageVector = MaterialSymbols.Rounded.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArcBookIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val stroke = Stroke(width = size.minDimension * 0.12f)
+        val w = size.width
+        val h = size.height
+        val padX = w * 0.08f
+        val top = h * 0.18f
+        val bottom = h * 0.82f
+        val midX = w / 2f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(padX, top),
+            size = androidx.compose.ui.geometry.Size(w - padX * 2f, bottom - top),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.10f, w * 0.10f),
+            style = stroke,
+        )
+        drawLine(
+            color = tint,
+            start = Offset(midX, top),
+            end = Offset(midX, bottom + h * 0.04f),
+            strokeWidth = stroke.width,
+        )
     }
 }
 

@@ -81,6 +81,8 @@ class HomeFeedViewModel(
     private val topSectionsState = MutableStateFlow(TopSectionsBundle())
     private val continueThumbCache = ConcurrentHashMap<String, String>()
     private val continueThumbUrls = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val continueTitleCache = ConcurrentHashMap<String, String>()
+    private val continueTitleOverrides = MutableStateFlow<Map<String, String>>(emptyMap())
 
     private val _events = Channel<HomeEvent>(Channel.UNLIMITED)
     val events: Flow<HomeEvent> = _events.receiveAsFlow()
@@ -125,11 +127,17 @@ class HomeFeedViewModel(
     private val continueWatchingFlow = combine(
         rawContinueWatchingFlow,
         continueThumbUrls,
-    ) { items, thumbOverrides ->
+        continueTitleOverrides,
+    ) { items, thumbOverrides, titleOverrides ->
         items.map { item ->
             val key = continueThumbCacheKey(item.normalizedTitle, item.episodeNumber)
             val resolvedThumb = thumbOverrides[key] ?: item.thumbnailUrl ?: item.sourceCoverUrl
-            item.copy(thumbnailUrl = resolvedThumb)
+            val resolvedTitle = titleOverrides[item.normalizedTitle] ?: continueTitleCache[item.normalizedTitle]
+                ?: item.title
+            item.copy(
+                title = resolvedTitle,
+                thumbnailUrl = resolvedThumb,
+            )
         }
     }
 
@@ -203,6 +211,7 @@ class HomeFeedViewModel(
             feed = feed.feed,
             heroLogos = feed.heroLogos,
             heroPosters = feed.heroPosters,
+            heroPosterResolvedIds = feed.heroPosterResolvedIds,
             heroBackdrops = feed.heroBackdrops,
             continueWatching = continueWatching,
             topAnimePeriod = topSections.animePeriod,
@@ -513,6 +522,7 @@ class HomeFeedViewModel(
                         feed = feed,
                         heroLogos = feedState.value.heroLogos,
                         heroPosters = feedState.value.heroPosters,
+                        heroPosterResolvedIds = feedState.value.heroPosterResolvedIds,
                         heroBackdrops = feedState.value.heroBackdrops,
                         error = null,
                     )
@@ -549,7 +559,7 @@ class HomeFeedViewModel(
                 val poster = assets.posterUrl?.takeIf { it.isNotBlank() }
                 val backdrop = assets.backdropUrl?.takeIf { it.isNotBlank() }
 
-                if (logo != null || poster != null || backdrop != null) {
+                if (logo != null || poster != null || backdrop != null || assets.isPosterResolved) {
                     if (id in isFirstSlideIds) {
                         if (poster != null && prefetchedPosters.add(poster)) {
                             imagePrefetcher.prefetchHeroPosters(listOf(poster))
@@ -567,6 +577,11 @@ class HomeFeedViewModel(
                                 current.heroPosters + (id to poster)
                             } else {
                                 current.heroPosters
+                            },
+                            heroPosterResolvedIds = if (assets.isPosterResolved) {
+                                current.heroPosterResolvedIds + id
+                            } else {
+                                current.heroPosterResolvedIds
                             },
                             heroBackdrops = if (backdrop != null) {
                                 current.heroBackdrops + (id to backdrop)
@@ -792,7 +807,7 @@ class HomeFeedViewModel(
             episodeId = epId,
             relatedAnimeIds = group.relatedAnimeIds,
             normalizedTitle = group.normalizedTitle,
-            title = latest.title,
+            title = continueTitleCache[group.normalizedTitle] ?: latest.title,
             episodeNumber = epNum,
             lastSecondSeenMs = lastSec,
             totalSecondsMs = totalSec,
@@ -816,9 +831,12 @@ class HomeFeedViewModel(
                         addAll(topSectionsState.value.topGenreAnimes)
                     }
                     val updates = mutableMapOf<String, String>()
+                    val titleUpdates = mutableMapOf<String, String>()
                     for (item in items) {
                         val key = continueThumbCacheKey(item.normalizedTitle, item.episodeNumber)
-                        if (continueThumbCache.containsKey(key)) continue
+                        val needsThumb = !continueThumbCache.containsKey(key)
+                        val needsTitle = !continueTitleCache.containsKey(item.normalizedTitle)
+                        if (!needsThumb && !needsTitle) continue
                         val epInt = item.episodeNumber.toInt().coerceAtLeast(1)
                         val matched = pool.firstOrNull {
                             canonicalContinueTitleKey(it.title) == item.normalizedTitle ||
@@ -842,23 +860,34 @@ class HomeFeedViewModel(
                         }
 
                         if (matched != null) {
-                            val epThumb = runCatching {
-                                anilistRepository.getSeasonEpisodesMetadata(matched)
-                                    .firstOrNull { it.number == epInt }
-                                    ?.thumbnail
-                            }.getOrNull()
-                            val url = epThumb?.takeIf { it.isNotBlank() }
-                                ?: feedState.value.heroBackdrops[matched.id]
-                                ?: matched.bannerImage?.takeIf { it.isNotBlank() }
-                                ?: matched.coverImage?.takeIf { it.isNotBlank() }
-                            if (url != null) {
-                                continueThumbCache[key] = url
-                                updates[key] = url
+                            val englishDisplayTitle = matched.englishTitle?.takeIf { it.isNotBlank() }
+                                ?: matched.title.takeIf { it.isNotBlank() }
+                            if (needsTitle && englishDisplayTitle != null) {
+                                continueTitleCache[item.normalizedTitle] = englishDisplayTitle
+                                titleUpdates[item.normalizedTitle] = englishDisplayTitle
+                            }
+                            if (needsThumb) {
+                                val epThumb = runCatching {
+                                    anilistRepository.getSeasonEpisodesMetadata(matched)
+                                        .firstOrNull { it.number == epInt }
+                                        ?.thumbnail
+                                }.getOrNull()
+                                val url = epThumb?.takeIf { it.isNotBlank() }
+                                    ?: feedState.value.heroBackdrops[matched.id]
+                                    ?: matched.bannerImage?.takeIf { it.isNotBlank() }
+                                    ?: matched.coverImage?.takeIf { it.isNotBlank() }
+                                if (url != null) {
+                                    continueThumbCache[key] = url
+                                    updates[key] = url
+                                }
                             }
                         }
                     }
                     if (updates.isNotEmpty()) {
                         continueThumbUrls.update { it + updates }
+                    }
+                    if (titleUpdates.isNotEmpty()) {
+                        continueTitleOverrides.update { it + titleUpdates }
                     }
                 }
             }
@@ -899,6 +928,7 @@ class HomeFeedViewModel(
         val feed: HomeAnilistFeed = HomeAnilistFeed(),
         val heroLogos: Map<Int, String> = emptyMap(),
         val heroPosters: Map<Int, String> = emptyMap(),
+        val heroPosterResolvedIds: Set<Int> = emptySet(),
         val heroBackdrops: Map<Int, String> = emptyMap(),
         val error: String? = null,
     )
@@ -976,6 +1006,7 @@ data class HomeUiState(
     val feed: HomeAnilistFeed = HomeAnilistFeed(),
     val heroLogos: Map<Int, String> = emptyMap(),
     val heroPosters: Map<Int, String> = emptyMap(),
+    val heroPosterResolvedIds: Set<Int> = emptySet(),
     val heroBackdrops: Map<Int, String> = emptyMap(),
     val continueWatching: List<ContinueWatchingItem> = emptyList(),
     val topAnimePeriod: HomeTopPeriod = HomeTopPeriod.WEEKLY,

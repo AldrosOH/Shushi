@@ -780,11 +780,14 @@ class AnilistSourceStreamHelper(
         rootSeriesTitles: List<String>,
     ): List<String> {
         val seasonTitles = buildSeasonTargetTitles(target, seasonNumber, rootSeriesTitles)
-        return (seasonTitles + rootSeriesTitles)
+        val strippedRoots = (target.searchTitles() + rootSeriesTitles)
+            .map { stripSeasonSuffixForSearch(it) }
+            .filter { it.length >= 3 }
+        return (seasonTitles + rootSeriesTitles + strippedRoots)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
-            .take(4)
+            .take(6)
     }
 
     private fun buildSeasonTargetTitles(
@@ -804,8 +807,10 @@ class AnilistSourceStreamHelper(
                 }
             }
             base.add("$primaryRoot Season $seasonNumber")
+            base.add("$primaryRoot $seasonNumber")
             if (shortRoot.isNotBlank() && shortRoot != primaryRoot) {
                 base.add("$shortRoot Season $seasonNumber")
+                base.add("$shortRoot $seasonNumber")
             }
         }
         return base.distinct()
@@ -869,7 +874,7 @@ class AnilistSourceStreamHelper(
                 try {
                     val page = source.getSearchAnime(1, query, source.getFilterList())
                     page.animes
-                        .take(6)
+                        .take(10)
                         .map { it.toDomainAnime(source.id) }
                         .distinctBy { it.url }
                         .let { networkToLocalAnime(it) }
@@ -884,9 +889,8 @@ class AnilistSourceStreamHelper(
                     collected.add(anime)
                 }
             }
-            if (collected.size >= 6) break
             if (!earlyStopTargets.isNullOrEmpty() &&
-                result.any { scoreRawTitles(it.title, earlyStopTargets) >= 78 }
+                result.any { scoreRawTitles(it.title, earlyStopTargets) >= 82 }
             ) {
                 break
             }
@@ -1003,11 +1007,36 @@ private val EXPLICIT_SEASON_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val TRAILING_SEQUEL_DIGIT_REGEX = Regex("\\s+([2-9])(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$")
+private val TRAILING_ROMAN_SEASON_REGEX = Regex(
+    "\\s+(ii|iii|iv|v|vi)(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$",
+    RegexOption.IGNORE_CASE,
+)
 private val EXPLICIT_PART_COUR_REGEX = Regex("\\b(?:part|cour)\\s*([2-9]\\d*)\\b", RegexOption.IGNORE_CASE)
 
+private fun stripSeasonSuffixForSearch(title: String): String {
+    return title
+        .replace(EXPLICIT_SEASON_REGEX, "")
+        .replace(TRAILING_ROMAN_SEASON_REGEX, "")
+        .replace(Regex("\\s+(?:part|cour)\\s*\\d+\\b", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s+"), " ")
+        .trim(' ', ':', '-', '–', '—')
+}
+
 internal fun extractSeasonNumberFromTitle(title: String): Int? {
-    val match = EXPLICIT_SEASON_REGEX.find(title) ?: return null
-    return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
+    EXPLICIT_SEASON_REGEX.find(title)?.let { match ->
+        return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull()
+    }
+    TRAILING_ROMAN_SEASON_REGEX.find(title.trim())?.groupValues?.getOrNull(1)?.lowercase()?.let { roman ->
+        return when (roman) {
+            "ii" -> 2
+            "iii" -> 3
+            "iv" -> 4
+            "v" -> 5
+            "vi" -> 6
+            else -> null
+        }
+    }
+    return null
 }
 
 internal fun scoreSeasonAwareCandidate(
@@ -1021,7 +1050,13 @@ internal fun scoreSeasonAwareCandidate(
     val normCandidate = normalizeAnimeTitle(candidateTitle)
     if (normCandidate.isBlank()) return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
 
-    val arcTargets = if (seasonNumber > 1) {
+    val effectiveSeasonNumber = if (seasonNumber == 1) {
+        seasonTargets.firstNotNullOfOrNull(::extractSeasonNumberFromTitle)?.takeIf { it > 1 } ?: seasonNumber
+    } else {
+        seasonNumber
+    }
+
+    val arcTargets = if (effectiveSeasonNumber > 1) {
         seasonTargets.filter { target ->
             val normTarget = normalizeAnimeTitle(target)
             normTarget !in rootNorms &&
@@ -1037,11 +1072,13 @@ internal fun scoreSeasonAwareCandidate(
     }
 
     val candSeason = extractSeasonNumberFromTitle(candidateTitle)
-    if (candSeason != null && candSeason != seasonNumber && (seasonNumber == 1 || arcSpecificScore < 60)) {
+    if (candSeason != null && candSeason != effectiveSeasonNumber &&
+        (effectiveSeasonNumber == 1 || arcSpecificScore < 60)
+    ) {
         return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
     }
 
-    if (seasonNumber == 1) {
+    if (effectiveSeasonNumber == 1) {
         val trailingDigit = TRAILING_SEQUEL_DIGIT_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
         if (trailingDigit != null && trailingDigit > 1) {
             val targetHasSameTrailingDigit = seasonTargets.any { target ->
@@ -1066,13 +1103,10 @@ internal fun scoreSeasonAwareCandidate(
         }
     }
 
-    if (seasonNumber > 1 && normCandidate in rootNorms && targetAnimeId != rootAnimeId) {
-        val seasonNorms = seasonTargets.map(::normalizeAnimeTitle).toSet()
-        if (normCandidate !in seasonNorms ||
-            seasonTargets.firstOrNull()?.let(::normalizeAnimeTitle) != normCandidate
-        ) {
-            return AnilistSourceStreamHelper.SeasonMatchScore(score = 25, isBaseOnlyMatch = true)
-        }
+    if (effectiveSeasonNumber > 1 && candSeason != effectiveSeasonNumber &&
+        normCandidate in rootNorms && targetAnimeId != rootAnimeId
+    ) {
+        return AnilistSourceStreamHelper.SeasonMatchScore(score = 25, isBaseOnlyMatch = true)
     }
 
     val score = scoreAnimeTitleSimilarity(candidateTitle, seasonTargets)

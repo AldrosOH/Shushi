@@ -44,6 +44,7 @@ class AnilistAnimeDetailScreen(
             onRetry = viewModel::refresh,
             onSelectTab = viewModel::selectTab,
             onSelectSeason = viewModel::selectSeason,
+            onSelectArc = viewModel::selectArc,
             onSelectMusicSeason = viewModel::selectMusicSeason,
             onEpisodeVisible = viewModel::onEpisodeVisible,
             onResolveMusicVideoUrl = viewModel::resolveSongVideoUrl,

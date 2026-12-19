@@ -271,6 +271,21 @@ private fun KurosawHomeFeedContent(
     val trendingRowState = rememberLazyListState()
     val isHeroVisible by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
 
+    // Seamlessly load more Most Popular anime as the user scrolls near the bottom
+    LaunchedEffect(listState, state.feed.popularHasNextPage, state.isLoadingMorePopular) {
+        if (!state.feed.popularHasNextPage || state.isLoadingMorePopular) return@LaunchedEffect
+        androidx.compose.runtime.snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            totalItems > 0 && lastVisible >= totalItems - 4
+        }.collect { nearBottom ->
+            if (nearBottom && state.feed.popularHasNextPage && !state.isLoadingMorePopular) {
+                onShowMorePopular()
+            }
+        }
+    }
+
     if (state.isLoadingFeed && state.feed.trending.isEmpty() && state.feed.popular.isEmpty()) {
         Box(
             modifier = Modifier
@@ -345,6 +360,7 @@ private fun KurosawHomeFeedContent(
                         slides = heroSlides,
                         heroLogos = state.heroLogos,
                         heroPosters = state.heroPosters,
+                        heroPosterResolvedIds = state.heroPosterResolvedIds,
                         heroBackdrops = state.heroBackdrops,
                         isWide = isWide,
                         isAutoScrollActive = isHeroVisible,
@@ -550,38 +566,19 @@ private fun KurosawHomeFeedContent(
                     }
                 }
 
-                if (state.feed.popularHasNextPage) {
-                    item(key = "popular_show_more") {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Button(
-                            onClick = onShowMorePopular,
-                            enabled = !state.isLoadingMorePopular,
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = HomeBackground,
-                                disabledContainerColor = Color.White.copy(alpha = 0.7f),
-                                disabledContentColor = HomeBackground,
-                            ),
-                            contentPadding = PaddingValues(vertical = 12.dp),
+                if (state.isLoadingMorePopular) {
+                    item(key = "popular_loading_more") {
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .height(46.dp),
+                                .padding(vertical = 20.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            if (state.isLoadingMorePopular) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = HomeBackground,
-                                )
-                            } else {
-                                Text(
-                                    text = stringResource(AMMR.strings.home_show_more),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
                         }
                     }
                 }
@@ -617,6 +614,7 @@ private fun AppleTvHeroCarousel(
     slides: List<HomeAnilistAnime>,
     heroLogos: Map<Int, String>,
     heroPosters: Map<Int, String>,
+    heroPosterResolvedIds: Set<Int>,
     heroBackdrops: Map<Int, String>,
     isWide: Boolean,
     isAutoScrollActive: Boolean,
@@ -653,6 +651,7 @@ private fun AppleTvHeroCarousel(
                 anime = anime,
                 logoUrl = heroLogos[anime.id],
                 heroPosterUrl = heroPosters[anime.id],
+                isPosterResolved = anime.id in heroPosterResolvedIds,
                 heroBackdropUrl = heroBackdrops[anime.id],
                 isWide = isWide,
                 onClick = onSlideClick,
@@ -730,21 +729,25 @@ private fun AppleTvHeroSlide(
     anime: HomeAnilistAnime,
     logoUrl: String?,
     heroPosterUrl: String?,
+    isPosterResolved: Boolean,
     heroBackdropUrl: String?,
     isWide: Boolean,
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
     val fallbackCoverUrl = anime.coverImage ?: anime.bannerImage
-    var committedUnderlayUrl by remember(anime.id) { mutableStateOf(fallbackCoverUrl) }
+    var committedUnderlayUrl by remember(anime.id) { mutableStateOf<String?>(null) }
     var primaryHeroFailed by remember(heroPosterUrl, anime.id) { mutableStateOf(false) }
-    val imageUrl = if (primaryHeroFailed) {
-        committedUnderlayUrl ?: fallbackCoverUrl
-    } else {
-        heroPosterUrl ?: fallbackCoverUrl
+    // Show only the final resolved main poster; keep dark background while resolving,
+    // and only fall back to the AniList cover if no main poster exists or loading fails.
+    val imageUrl = when {
+        primaryHeroFailed -> committedUnderlayUrl ?: fallbackCoverUrl
+        !heroPosterUrl.isNullOrBlank() -> heroPosterUrl
+        isPosterResolved -> fallbackCoverUrl
+        else -> null
     }
     val heroRequest = remember(imageUrl, isWide, context) {
-        HomeImageRequests.heroPoster(context, imageUrl, isWide = isWide)
+        imageUrl?.let { HomeImageRequests.heroPoster(context, it, isWide = isWide) }
     }
     var logoReady by remember(logoUrl) { mutableStateOf(false) }
     var logoFailed by remember(logoUrl) { mutableStateOf(false) }
@@ -780,26 +783,28 @@ private fun AppleTvHeroSlide(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        SeamlessHeroArtwork(
-            model = heroRequest,
-            contentDescription = anime.title,
-            alignment = Alignment.TopCenter,
-            blurRadius = 0.dp,
-            topVignetteAlpha = 0.20f,
-            fadeStartFraction = 0.34f,
-            containerBackground = if (hasFallbackUnderlay) Color.Transparent else HomeBackground,
-            onSuccess = {
-                if (imageUrl != null && imageUrl != committedUnderlayUrl) {
-                    committedUnderlayUrl = imageUrl
-                }
-            },
-            onError = {
-                if (!primaryHeroFailed && imageUrl != fallbackCoverUrl) {
-                    primaryHeroFailed = true
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (heroRequest != null) {
+            SeamlessHeroArtwork(
+                model = heroRequest,
+                contentDescription = anime.title,
+                alignment = Alignment.TopCenter,
+                blurRadius = 0.dp,
+                topVignetteAlpha = 0.20f,
+                fadeStartFraction = 0.34f,
+                containerBackground = if (hasFallbackUnderlay) Color.Transparent else HomeBackground,
+                onSuccess = {
+                    if (imageUrl != null && imageUrl != committedUnderlayUrl) {
+                        committedUnderlayUrl = imageUrl
+                    }
+                },
+                onError = {
+                    if (!primaryHeroFailed && imageUrl != fallbackCoverUrl) {
+                        primaryHeroFailed = true
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         Column(
             modifier = Modifier

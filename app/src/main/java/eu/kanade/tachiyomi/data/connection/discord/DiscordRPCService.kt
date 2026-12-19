@@ -96,10 +96,19 @@ class DiscordRPCService : Service() {
     }
 
     override fun onDestroy() {
+        clearActivityAndCloseSync()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         NotificationReceiver.dismissNotification(this, Notifications.ID_DISCORD_RPC)
-        rpc?.closeRPC()
-        rpc = null
         super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        handler.removeCallbacksAndMessages(null)
+        clearActivityAndCloseSync()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        NotificationReceiver.dismissNotification(this, Notifications.ID_DISCORD_RPC)
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent): IBinder? {
@@ -119,7 +128,7 @@ class DiscordRPCService : Service() {
             ACTION_RESTART -> restartRPC()
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun restartRPC() {
@@ -223,19 +232,42 @@ class DiscordRPCService : Service() {
         }
 
         fun stop(context: Context, delay: Long = 30000L) {
+            val appCtx = context.applicationContext
             handler.removeCallbacksAndMessages(null)
-            if (delay > 0) {
-                handler.postDelayed({
+            val doStop = {
+                discordScope.launch(Dispatchers.IO) {
+                    clearActivity()
                     try {
+                        appCtx.stopService(Intent(appCtx, DiscordRPCService::class.java))
                     } catch (e: Exception) {
                         logcat(LogPriority.ERROR, e) { "Failed to stop discord rpc service" }
                     }
-                }, delay)
+                }
+            }
+            if (delay > 0) {
+                handler.postDelayed({ doStop() }, delay)
             } else {
+                doStop()
+            }
+        }
+
+        private fun clearActivityAndCloseSync() {
+            playerActivityJob?.cancel()
+            playerActivityJob = null
+            val currentRpc = rpc
+            rpc = null
+            if (currentRpc != null) {
                 try {
-                    context.stopService(Intent(context, DiscordRPCService::class.java))
-                } catch (e: Exception) {
-                    logcat(LogPriority.ERROR, e) { "Failed to stop discord rpc service" }
+                    if (currentRpc.isConnected()) {
+                        kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                            withTimeoutOrNull(400L) {
+                                currentRpc.clearRPC()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    currentRpc.closeRPC()
                 }
             }
         }
@@ -395,8 +427,8 @@ class DiscordRPCService : Service() {
             )
 
             val rpcExternalAsset = getRPCExternalAsset(context)
-            val smallImage = withTimeoutOrNull(4_000L) {
-                resolveShushiLogoAsset(DiscordRPCExternalAsset.defaultClient, rpcExternalAsset)
+            val smallImage = withTimeoutOrNull(8_000L) {
+                resolveShushiLogoAsset(rpcExternalAsset)
             }
             val largeImage = normalizeDiscordAssetUri(playerData.thumbnailUrl)
                 ?: smallImage
@@ -471,7 +503,7 @@ class DiscordRPCService : Service() {
                     withContext(Dispatchers.Main) {
                         start(context.applicationContext)
                     }
-                    repeat(15) {
+                    repeat(30) {
                         if (rpc != null) return@repeat
                         kotlinx.coroutines.delay(150L)
                     }
@@ -573,14 +605,15 @@ class DiscordRPCService : Service() {
         }
 
         private suspend fun resolveShushiLogoAsset(
-            client: OkHttpClient,
             discordRpcExternalAsset: DiscordRPCExternalAsset,
         ): String? {
-            val reachable = shushiLogoReachable ?: checkPublicUrlReachable(client, SHUSHI_LOGO_URL).also {
-                shushiLogoReachable = it
+            // Do not cache transient HEAD failures as permanent `false`; resolve directly via Discord external-assets
+            // (which already caches successful `mp:` URIs in `externalAssetCache`).
+            val resolved = resolveDiscordExternalAsset(discordRpcExternalAsset, SHUSHI_LOGO_URL)
+            if (resolved == null) {
+                logcat(LogPriority.WARN) { "Failed to resolve Shushi logo external asset from $SHUSHI_LOGO_URL" }
             }
-            if (!reachable) return null
-            return resolveDiscordExternalAsset(discordRpcExternalAsset, SHUSHI_LOGO_URL)
+            return resolved
         }
 
         private suspend fun checkPublicUrlReachable(client: OkHttpClient, url: String): Boolean {

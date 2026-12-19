@@ -13,6 +13,8 @@ class DiscordRPC(
     private val discordWebSocket: DiscordWebSocket = DiscordWebSocketImpl(token, onAuthFailed = onAuthFailed)
     private var rpc: Presence? = null
 
+    fun isConnected(): Boolean = discordWebSocket.isConnected()
+
     /**
      * Closes the Rich Presence connection.
      */

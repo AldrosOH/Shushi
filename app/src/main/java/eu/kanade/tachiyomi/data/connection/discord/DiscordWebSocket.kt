@@ -31,6 +31,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 sealed interface DiscordWebSocket : CoroutineScope {
+    fun isConnected(): Boolean
     suspend fun sendActivity(presence: Presence)
     fun close()
 }
@@ -84,21 +85,26 @@ open class DiscordWebSocketImpl(
         webSocket?.send(json.encodeToString(response))
     }
 
+    override fun isConnected(): Boolean = connectionState.value && !isClosing
+
     override fun close() {
         isClosing = true
-        webSocket?.send(
-            json.encodeToString(
-                Presence.Response(
-                    op = OpCode.PRESENCE_UPDATE.value.toLong(),
-                    d = Presence(status = "offline"),
+        if (connectionState.value) {
+            webSocket?.send(
+                json.encodeToString(
+                    Presence.Response(
+                        op = OpCode.PRESENCE_UPDATE.value.toLong(),
+                        d = Presence(status = "offline"),
+                    ),
                 ),
-            ),
-        )
+            )
+        }
         webSocket?.close(4000, "Interrupt")
         connectionState.update { false }
     }
 
     override suspend fun sendActivity(presence: Presence) {
+        if (isClosing) return
         try {
             val response = Presence.Response(
                 op = OpCode.PRESENCE_UPDATE.value.toLong(),

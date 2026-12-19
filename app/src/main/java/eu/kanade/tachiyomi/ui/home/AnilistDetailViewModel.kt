@@ -15,6 +15,7 @@ import eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
 import eu.kanade.tachiyomi.data.track.anilist.AnilistMediaDetail
 import eu.kanade.tachiyomi.data.track.anilist.AnilistRelationEntry
 import eu.kanade.tachiyomi.data.track.anilist.AnilistSeasonEntry
+import eu.kanade.tachiyomi.data.track.anilist.AnimeArc
 import eu.kanade.tachiyomi.data.track.anilist.AnimeThemeSong
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
@@ -77,6 +78,8 @@ data class AnilistDetailUiState(
     val isResolvingHeroArt: Boolean = false,
     val seasons: List<AnilistSeasonEntry> = emptyList(),
     val selectedSeasonIndex: Int = 0,
+    val arcs: List<AnimeArc> = emptyList(),
+    val selectedArcIndex: Int? = null,
     val selectedTab: DetailTab = DetailTab.EPISODES,
     val episodes: List<DetailEpisodeUi> = emptyList(),
     val selectedEpisodeNumber: Int = 1,
@@ -228,6 +231,8 @@ class AnilistDetailViewModel(
             isResolvingHeroArt = loadBundle.isResolvingHeroArt,
             seasons = loadBundle.seasons,
             selectedSeasonIndex = loadBundle.selectedSeasonIndex,
+            arcs = loadBundle.arcs,
+            selectedArcIndex = loadBundle.selectedArcIndex,
             selectedTab = controls.selectedTab,
             episodes = loadBundle.episodes,
             selectedEpisodeNumber = controls.selectedEpisodeNumber,
@@ -448,9 +453,15 @@ class AnilistDetailViewModel(
 
                         // Keep Featured Anime and Anime Detail logos 100% consistent:
                         // only suppress if a non-TV special/movie/OVA recycles its parent TV series' exact logo URL.
-                        val parentLogoUrls = if (currentResolvedLogo != null &&
-                            detail.anime.format in setOf("MOVIE", "SPECIAL", "OVA")
-                        ) {
+                        val needsParentLogos = currentResolvedLogo != null && (
+                            detail.anime.format in setOf("MOVIE", "SPECIAL", "OVA") ||
+                                (
+                                    detail.anime.format in setOf("TV", "TV_SHORT", "ONA") &&
+                                        currentResolvedLogo.contains("taizen.moe", ignoreCase = true) &&
+                                        detail.relations.any { it.relationType == "PREQUEL" }
+                                    )
+                            )
+                        val parentLogoUrls = if (needsParentLogos) {
                             val parentRelations = detail.relations.filter { rel ->
                                 rel.relationType in setOf("PREQUEL", "PARENT") &&
                                     rel.anime.format in setOf("TV", "TV_SHORT", "ONA")
@@ -492,11 +503,35 @@ class AnilistDetailViewModel(
                             null
                         }
                         val finalLogo = if (suppressDuplicateLogo) null else currentResolvedLogo
-                        if (!finalLogo.isNullOrBlank()) imagePrefetcher.prefetchUrls(listOf(finalLogo))
+                        val resolvedSequelLogo = if (
+                            detail.anime.format != "MOVIE" &&
+                            finalLogo != null &&
+                            parentLogoUrls.isNotEmpty() &&
+                            finalLogo in parentLogoUrls &&
+                            finalLogo.contains("taizen.moe", ignoreCase = true)
+                        ) {
+                            // Subtitle sequels like Bleach: TYBW share the parent's Taizen show ID/logo;
+                            // check AniPM under the prequel title for the updated sequel logo (e.g. TYBW).
+                            val prequelAnime = detail.relations.firstOrNull { it.relationType == "PREQUEL" }?.anime
+                            val prequelAnipmLogo = prequelAnime?.let {
+                                anilistRepository.fetchAnipmArt(
+                                    anilistId = it.id,
+                                    idMal = it.idMal,
+                                    anime = it,
+                                    forceRefresh = forceRefresh,
+                                )?.logoUrl
+                            }
+                            prequelAnipmLogo?.takeIf { it != finalLogo } ?: finalLogo
+                        } else {
+                            finalLogo
+                        }
+                        if (!resolvedSequelLogo.isNullOrBlank()) {
+                            imagePrefetcher.prefetchUrls(listOf(resolvedSequelLogo))
+                        }
                         if (!resolvedBanner.isNullOrBlank()) imagePrefetcher.prefetchUrls(listOf(resolvedBanner))
                         detailLoadState.update { current ->
                             current.copy(
-                                titleLogoUrl = finalLogo,
+                                titleLogoUrl = resolvedSequelLogo,
                                 heroArtUrl = current.heroArtUrl
                                     ?: resolvedBanner
                                     ?: detail.anime.bannerImage
@@ -541,6 +576,27 @@ class AnilistDetailViewModel(
                             isLoadingSeasonEpisodes = true,
                             error = null,
                         )
+                    }
+
+                    // Start fetching arcs immediately in parallel for long-running shows so the button appears fast
+                    if (initialCount >= 36) {
+                        launch {
+                            val resolvedArcs = anilistRepository.getAnimeArcs(
+                                anime = detail.anime,
+                                maxEpisode = initialCount,
+                            )
+                            if (resolvedArcs.size >= 2) {
+                                detailLoadState.update { current ->
+                                    val activeEpCount = current.seasons.getOrNull(current.selectedSeasonIndex)
+                                        ?.episodeCount ?: initialCount
+                                    if (activeEpCount >= 36) {
+                                        current.copy(arcs = resolvedArcs)
+                                    } else {
+                                        current
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // Publish accurate season list first without blocking on Taizen/Kitsu episode metadata
@@ -796,6 +852,13 @@ class AnilistDetailViewModel(
         }
     }
 
+    fun selectArc(index: Int?) {
+        detailLoadState.update { current ->
+            val validIndex = index?.takeIf { it in current.arcs.indices }
+            current.copy(selectedArcIndex = validIndex)
+        }
+    }
+
     fun selectSeason(index: Int) {
         val currentSeasons = detailLoadState.value.seasons
         val season = currentSeasons.getOrNull(index) ?: return
@@ -811,6 +874,8 @@ class AnilistDetailViewModel(
         detailLoadState.update {
             it.copy(
                 selectedSeasonIndex = index,
+                arcs = emptyList(),
+                selectedArcIndex = null,
                 episodes = instantSeasonPlaceholders,
                 isLoadingSeasonEpisodes = true,
             )
@@ -818,6 +883,23 @@ class AnilistDetailViewModel(
 
         seasonLoadJob?.cancel()
         seasonLoadJob = viewModelScope.launch {
+            if (season.episodeCount >= 36) {
+                launch {
+                    val seasonArcs = anilistRepository.getAnimeArcs(
+                        anime = season.anime,
+                        maxEpisode = season.episodeCount,
+                    )
+                    if (seasonArcs.size >= 2) {
+                        detailLoadState.update { current ->
+                            if (current.selectedSeasonIndex == index) {
+                                current.copy(arcs = seasonArcs)
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            }
             val detailDeferred = async { anilistRepository.getMediaDetail(season.anime.id) }
             val kitsuDeferred = async {
                 anilistRepository.getSeasonEpisodesMetadata(
@@ -898,7 +980,10 @@ class AnilistDetailViewModel(
         val selectedIdx = state.value.selectedSeasonIndex
         val seasonEntry = seasons.getOrNull(selectedIdx)
         val seasonAnime = seasonEntry?.anime ?: state.value.rootAnime ?: return
-        val seasonNum = seasonEntry?.seasonNumber ?: 1
+        val seasonNum = seasonEntry?.seasonNumber
+            ?: extractSeasonNumberFromTitle(seasonAnime.englishTitle ?: seasonAnime.title)
+            ?: extractSeasonNumberFromTitle(seasonAnime.romajiTitle.orEmpty())
+            ?: 1
         val cumulativeOffset = if (selectedIdx > 0) {
             seasons.take(selectedIdx).sumOf { it.episodeCount }
         } else {
@@ -961,7 +1046,10 @@ class AnilistDetailViewModel(
         val selectedIdx = state.value.selectedSeasonIndex
         val seasonEntry = seasons.getOrNull(selectedIdx)
         val seasonTarget = seasonEntry?.anime ?: state.value.rootAnime
-        val seasonNum = seasonEntry?.seasonNumber ?: 1
+        val seasonNum = seasonEntry?.seasonNumber
+            ?: seasonTarget?.let { extractSeasonNumberFromTitle(it.englishTitle ?: it.title) }
+            ?: seasonTarget?.let { extractSeasonNumberFromTitle(it.romajiTitle.orEmpty()) }
+            ?: 1
         val cumulativeOffset = if (selectedIdx > 0) {
             seasons.take(selectedIdx).sumOf { it.episodeCount }
         } else {
@@ -1180,6 +1268,8 @@ class AnilistDetailViewModel(
         val isResolvingHeroArt: Boolean = false,
         val seasons: List<AnilistSeasonEntry> = emptyList(),
         val selectedSeasonIndex: Int = 0,
+        val arcs: List<AnimeArc> = emptyList(),
+        val selectedArcIndex: Int? = null,
         val episodes: List<DetailEpisodeUi> = emptyList(),
         val isLoading: Boolean = false,
         val isLoadingSeasonEpisodes: Boolean = false,

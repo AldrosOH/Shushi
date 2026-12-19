@@ -313,7 +313,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
     override fun onStop(owner: LifecycleOwner) {
         SecureActivityDelegate.onApplicationStopped(this)
         // AM (DISCORD_RPC) -->
-        DiscordRPCService.stop(applicationContext, 10000L)
+        DiscordRPCService.stop(applicationContext, 1500L)
         // <-- AM (DISCORD_RPC)
     }
 

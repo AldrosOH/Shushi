@@ -7,15 +7,18 @@ import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Rect
@@ -103,10 +106,17 @@ private fun detailTransformSpec(
         ?: return TransformOrigin.Center to 0.86f
     val rect = origin?.takeIf { !it.isEmpty }
         ?: return TransformOrigin.Center to 0.86f
-    val pivotX = ((rect.center.x - container.left) / container.width).coerceIn(0.05f, 0.95f)
-    val pivotY = ((rect.center.y - container.top) / container.height).coerceIn(0.05f, 0.95f)
-    val widthRatio = (rect.width / container.width).coerceIn(0.18f, 0.52f)
-    return TransformOrigin(pivotX, pivotY) to widthRatio
+    val isHeroCard = rect.width >= container.width * 0.75f
+    return if (isHeroCard) {
+        val pivotY = ((rect.center.y - container.top) / container.height).coerceIn(0.20f, 0.45f)
+        val heightScale = (rect.height / container.height).coerceIn(0.78f, 0.90f)
+        TransformOrigin(0.5f, pivotY) to heightScale
+    } else {
+        val pivotX = ((rect.center.x - container.left) / container.width).coerceIn(0.05f, 0.95f)
+        val pivotY = ((rect.center.y - container.top) / container.height).coerceIn(0.05f, 0.95f)
+        val widthRatio = (rect.width / container.width).coerceIn(0.18f, 0.52f)
+        TransformOrigin(pivotX, pivotY) to widthRatio
+    }
 }
 
 @Composable
@@ -130,38 +140,84 @@ fun DefaultNavigatorScreenTransition(
 
             when {
                 isOpeningDetail -> {
-                    val (pivot, initialScale) = detailTransformSpec(
-                        origin = (targetState as AnilistAnimeDetailScreen).originBounds,
-                        containerBounds = containerBoundsHolder.bounds,
-                    )
-                    ContentTransform(
-                        targetContentEnter = scaleIn(
-                            animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing),
-                            initialScale = initialScale,
-                            transformOrigin = pivot,
-                        ) + fadeIn(animationSpec = tween(durationMillis = 180)),
-                        initialContentExit = fadeOut(
-                            animationSpec = tween(durationMillis = 240, delayMillis = 60),
-                        ),
-                        targetContentZIndex = 1f,
-                    )
+                    val targetScreen = targetState as AnilistAnimeDetailScreen
+                    val container = containerBoundsHolder.bounds
+                    val origin = targetScreen.originBounds
+                    val isHeroCard = container != null && !container.isEmpty &&
+                        origin != null && !origin.isEmpty &&
+                        origin.width >= container.width * 0.75f
+                    if (isHeroCard) {
+                        // Expand downward from the featured hero card like the More/Less synopsis animation
+                        ContentTransform(
+                            targetContentEnter = expandVertically(
+                                animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                                expandFrom = Alignment.Top,
+                                initialHeight = { fullHeight ->
+                                    origin.height.toInt().coerceIn(fullHeight / 3, (fullHeight * 0.85f).toInt())
+                                },
+                            ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+                            initialContentExit = fadeOut(
+                                animationSpec = tween(durationMillis = 220, delayMillis = 100),
+                            ),
+                            targetContentZIndex = 1f,
+                        )
+                    } else {
+                        val (pivot, initialScale) = detailTransformSpec(
+                            origin = origin,
+                            containerBounds = container,
+                        )
+                        ContentTransform(
+                            targetContentEnter = scaleIn(
+                                animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing),
+                                initialScale = initialScale,
+                                transformOrigin = pivot,
+                            ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+                            initialContentExit = fadeOut(
+                                animationSpec = tween(durationMillis = 240, delayMillis = 60),
+                            ),
+                            targetContentZIndex = 1f,
+                        )
+                    }
                 }
                 isClosingDetail -> {
-                    val (pivot, targetScale) = detailTransformSpec(
-                        origin = (initialState as AnilistAnimeDetailScreen).originBounds,
-                        containerBounds = containerBoundsHolder.bounds,
-                    )
-                    ContentTransform(
-                        targetContentEnter = fadeIn(animationSpec = tween(durationMillis = 200)),
-                        initialContentExit = scaleOut(
-                            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
-                            targetScale = targetScale,
-                            transformOrigin = pivot,
-                        ) + fadeOut(
-                            animationSpec = tween(durationMillis = 200, delayMillis = 60),
-                        ),
-                        targetContentZIndex = -1f,
-                    )
+                    val initialScreen = initialState as AnilistAnimeDetailScreen
+                    val container = containerBoundsHolder.bounds
+                    val origin = initialScreen.originBounds
+                    val isHeroCard = container != null && !container.isEmpty &&
+                        origin != null && !origin.isEmpty &&
+                        origin.width >= container.width * 0.75f
+                    if (isHeroCard) {
+                        // Shrink back up into the featured hero card like the Less synopsis animation
+                        ContentTransform(
+                            targetContentEnter = fadeIn(animationSpec = tween(durationMillis = 180)),
+                            initialContentExit = shrinkVertically(
+                                animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                                shrinkTowards = Alignment.Top,
+                                targetHeight = { fullHeight ->
+                                    origin.height.toInt().coerceIn(fullHeight / 3, (fullHeight * 0.85f).toInt())
+                                },
+                            ) + fadeOut(
+                                animationSpec = tween(durationMillis = 180, delayMillis = 100),
+                            ),
+                            targetContentZIndex = -1f,
+                        )
+                    } else {
+                        val (pivot, targetScale) = detailTransformSpec(
+                            origin = origin,
+                            containerBounds = container,
+                        )
+                        ContentTransform(
+                            targetContentEnter = fadeIn(animationSpec = tween(durationMillis = 200)),
+                            initialContentExit = scaleOut(
+                                animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                                targetScale = targetScale,
+                                transformOrigin = pivot,
+                            ) + fadeOut(
+                                animationSpec = tween(durationMillis = 200, delayMillis = 60),
+                            ),
+                            targetContentZIndex = -1f,
+                        )
+                    }
                 }
                 else -> {
                     materialSharedAxisX(

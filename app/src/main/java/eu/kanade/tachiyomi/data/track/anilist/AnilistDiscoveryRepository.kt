@@ -305,12 +305,24 @@ data class AnipmArtResult(
 )
 
 @Immutable
+data class AnimeArc(
+    val name: String,
+    val startEpisode: Int,
+    val endEpisode: Int,
+) {
+    val rangeLabel: String
+        get() = if (startEpisode == endEpisode) "$startEpisode" else "$startEpisode–$endEpisode"
+}
+
+@Immutable
 data class TaizenHeroAssets(
     val logoUrl: String? = null,
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
     val hasEnglishLogo: Boolean = false,
+    val englishLogoLikes: Int = 0,
     val nonEnglishLogoUrl: String? = null,
+    val isPosterResolved: Boolean = false,
 )
 
 @Immutable
@@ -378,6 +390,7 @@ class AnilistDiscoveryRepository(
     private val tvdbLogoCache = ConcurrentHashMap<Int, String>()
     private val anipmArtCache = ConcurrentHashMap<Int, AnipmArtResult>()
     private val anipmInFlight = ConcurrentHashMap<Int, CompletableDeferred<AnipmArtResult?>>()
+    private val animeArcsCache = ConcurrentHashMap<Int, List<AnimeArc>>()
     private val imdbIdCache = ConcurrentHashMap<Int, String>()
     private val detailBannerCache = ConcurrentHashMap<Int, String>()
     private val seasonBannerCache = ConcurrentHashMap<Int, String>()
@@ -869,13 +882,18 @@ class AnilistDiscoveryRepository(
             return@withContext null
         }
 
+        // Prefer community-verified Taizen lang="en" logos (likes >= 1, e.g. classic Bleach `likes=11`),
+        // otherwise prefer AniPM (avoids unrated/likes=0 Taizen uploads mis-tagged as "en" like Firefly Wedding).
         val (taizenAssets, _) = fetchTaizenSingleAssets(
             anilistId = anilistId,
             idMal = effectiveMal,
             isMovie = isMovie,
         )
-        val taizenLogo = taizenAssets?.takeIf { it.hasEnglishLogo }?.logoUrl
-        if (!taizenLogo.isNullOrBlank()) {
+        val hasVerifiedTaizenLogo = taizenAssets?.hasEnglishLogo == true &&
+            !taizenAssets.logoUrl.isNullOrBlank() &&
+            taizenAssets.englishLogoLikes >= 1
+        if (hasVerifiedTaizenLogo) {
+            val taizenLogo = taizenAssets.logoUrl!!
             tvdbLogoCache[anilistId] = taizenLogo
             logoMissUntil.remove(anilistId)
             return@withContext taizenLogo
@@ -887,11 +905,18 @@ class AnilistDiscoveryRepository(
             anime = resolvedAnime,
             forceRefresh = forceRefresh,
         )
-        val logo = art?.logoUrl
-        if (!logo.isNullOrBlank()) {
-            tvdbLogoCache[anilistId] = logo
+        val anipmLogo = art?.logoUrl
+        if (!anipmLogo.isNullOrBlank()) {
+            tvdbLogoCache[anilistId] = anipmLogo
             logoMissUntil.remove(anilistId)
-            return@withContext logo
+            return@withContext anipmLogo
+        }
+
+        val fallbackTaizenLogo = taizenAssets?.takeIf { it.hasEnglishLogo }?.logoUrl
+        if (!fallbackTaizenLogo.isNullOrBlank()) {
+            tvdbLogoCache[anilistId] = fallbackTaizenLogo
+            logoMissUntil.remove(anilistId)
+            return@withContext fallbackTaizenLogo
         }
 
         logoMissUntil[anilistId] = System.currentTimeMillis() + LOGO_MISS_TTL_MS
@@ -1483,7 +1508,7 @@ class AnilistDiscoveryRepository(
         val result = ConcurrentHashMap<Int, TaizenHeroAssets>()
         val missing = mutableListOf<HomeAnilistAnime>()
         animes.forEach { anime ->
-            val cached = if (forceRefresh) null else taizenHeroAssetsCache[anime.id]
+            val cached = if (forceRefresh) null else taizenHeroAssetsCache[anime.id]?.takeIf { it.isPosterResolved }
             if (cached != null) {
                 result[anime.id] = cached
                 onResolved(anime.id, cached)
@@ -1567,17 +1592,17 @@ class AnilistDiscoveryRepository(
                             else -> null
                         }
                     }
-                    val tzPoster = primary?.posterUrl ?: secondary?.posterUrl
                     val tzBackdrop = primary?.backdropUrl ?: secondary?.backdropUrl
-                    if (tzLogo != null) tvdbLogoCache[anime.id] = tzLogo
-                    if (tzLogo != null || tzPoster != null || tzBackdrop != null) {
+                    // Emit only backdrop early; wait for finalized AniPM-first logo + resolveFeaturedHdPoster
+                    // so neither mis-tagged Taizen logos nor intermediate posters flash.
+                    if (tzBackdrop != null) {
                         val partial = TaizenHeroAssets(
-                            logoUrl = tzLogo,
-                            posterUrl = tzPoster ?: ANIPM_FLAGSHIP_ALT_PORTRAITS[anime.id],
+                            logoUrl = null,
+                            posterUrl = null,
                             backdropUrl = tzBackdrop,
-                            hasEnglishLogo = tzLogo != null,
+                            hasEnglishLogo = false,
+                            isPosterResolved = false,
                         )
-                        result[anime.id] = partial
                         onResolved(anime.id, partial)
                     }
                 }
@@ -1598,7 +1623,12 @@ class AnilistDiscoveryRepository(
                     if (imdb != null) imdbIdCache[anime.id] = imdb
 
                     val isSequelTitle = isSequelSeasonTitle(anime.englishTitle ?: anime.title)
-                    val taizenEnglishLogo = when {
+                    val verifiedTaizenAssets = when {
+                        primary?.hasEnglishLogo == true && primary.englishLogoLikes >= 1 -> primary
+                        secondary?.hasEnglishLogo == true && secondary.englishLogoLikes >= 1 -> secondary
+                        else -> null
+                    }
+                    val anyTaizenEnglishLogo = when {
                         primary?.hasEnglishLogo == true -> primary.logoUrl
                         secondary?.hasEnglishLogo == true -> secondary.logoUrl
                         else -> null
@@ -1606,7 +1636,7 @@ class AnilistDiscoveryRepository(
                     val resolvedLogo = if (isSequelTitle) {
                         art?.logoUrl
                     } else {
-                        taizenEnglishLogo ?: art?.logoUrl
+                        verifiedTaizenAssets?.logoUrl ?: art?.logoUrl ?: anyTaizenEnglishLogo
                     }
                     val taizenPoster = primary?.posterUrl ?: secondary?.posterUrl
                     val taizenBackdrop = primary?.backdropUrl ?: secondary?.backdropUrl
@@ -1627,6 +1657,7 @@ class AnilistDiscoveryRepository(
                         posterUrl = hdPoster,
                         backdropUrl = taizenBackdrop ?: art?.backdropUrl,
                         hasEnglishLogo = !resolvedLogo.isNullOrBlank(),
+                        isPosterResolved = true,
                     )
                     taizenHeroAssetsCache[anime.id] = finalAssets
                     result[anime.id] = finalAssets
@@ -1745,8 +1776,113 @@ class AnilistDiscoveryRepository(
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
             hasEnglishLogo = englishLogoArtwork != null,
+            englishLogoLikes = englishLogoArtwork?.third?.second ?: 0,
             nonEnglishLogoUrl = nonEnglishLogoArtwork?.first ?: logo,
         )
+    }
+
+    suspend fun getAnimeArcs(
+        anime: HomeAnilistAnime,
+        maxEpisode: Int?,
+    ): List<AnimeArc> = withContext(Dispatchers.IO) {
+        animeArcsCache[anime.id]?.let { return@withContext it }
+
+        val titleCandidates = listOfNotNull(
+            anime.englishTitle?.takeIf { it.isNotBlank() },
+            anime.title.takeIf { it.isNotBlank() },
+            anime.romajiTitle?.takeIf { it.isNotBlank() },
+        ).map { raw ->
+            raw.replace(Regex("\\s*\\([^)]*\\)\\s*$"), "").trim()
+        }.filter { it.isNotBlank() }.distinct()
+
+        for (rawTitle in titleCandidates) {
+            val arcs = fetchWikipediaArcsFast(rawTitle, maxEpisode)
+            if (arcs.size >= 2) {
+                animeArcsCache[anime.id] = arcs
+                return@withContext arcs
+            }
+        }
+
+        animeArcsCache[anime.id] = emptyList()
+        emptyList()
+    }
+
+    private suspend fun fetchWikipediaArcsFast(
+        rawTitle: String,
+        maxEpisode: Int?,
+    ): List<AnimeArc> {
+        val headers = Headers.headersOf("User-Agent", "ShushiApp/1.9 (Android)")
+        // 1. Single case-insensitive Wikipedia call using title-cased page title + redirects=1
+        val titleCased = rawTitle.lowercase().split(Regex("\\s+")).joinToString("_") { word ->
+            word.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        }
+        val directPage = "List_of_${titleCased}_episodes"
+        val directArcs = fetchWikipediaOverviewSection(directPage, headers, maxEpisode)
+        if (directArcs.size >= 2) return directArcs
+
+        // 2. Fallback: single search+content request to handle non-standard Wikipedia capitalization/titles
+        return try {
+            val encodedQuery = URLEncoder.encode("intitle:\"List of $rawTitle episodes\"", "UTF-8")
+            val searchUrl = "https://en.wikipedia.org/w/api.php?action=query&generator=search" +
+                "&gsrsearch=$encodedQuery&gsrlimit=2&prop=revisions&rvprop=content&rvslots=main" +
+                "&rvsection=1&format=json"
+            val body = metadataClient.newCall(GET(searchUrl, headers))
+                .awaitSuccess()
+                .use { it.body.string() }
+            val pagesObj = json.parseToJsonElement(body)
+                .jsonObject["query"]?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("pages")?.takeIf { it !is JsonNull }?.jsonObject
+                ?: return emptyList()
+            for (pageElem in pagesObj.values) {
+                val wikitext = pageElem.takeIf { it !is JsonNull }?.jsonObject
+                    ?.get("revisions")?.takeIf { it !is JsonNull }?.jsonArray
+                    ?.firstOrNull()?.jsonObject
+                    ?.get("slots")?.jsonObject
+                    ?.get("main")?.jsonObject
+                    ?.get("*")?.jsonPrimitive?.content
+                    ?: continue
+                val parsed = parseWikipediaSeriesOverviewArcs(wikitext = wikitext, maxEpisode = maxEpisode)
+                if (parsed.size >= 2) return parsed
+            }
+            emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun fetchWikipediaOverviewSection(
+        pageTitle: String,
+        headers: Headers,
+        maxEpisode: Int?,
+    ): List<AnimeArc> {
+        return try {
+            val encodedPage = URLEncoder.encode(pageTitle, "UTF-8")
+            val wikitextUrl = "https://en.wikipedia.org/w/api.php?action=query&redirects=1" +
+                "&prop=revisions&rvprop=content&rvslots=main&rvsection=1&titles=$encodedPage&format=json"
+            val wikitextBody = metadataClient.newCall(GET(wikitextUrl, headers))
+                .awaitSuccess()
+                .use { it.body.string() }
+            val pagesObj = json.parseToJsonElement(wikitextBody)
+                .jsonObject["query"]?.takeIf { it !is JsonNull }?.jsonObject
+                ?.get("pages")?.takeIf { it !is JsonNull }?.jsonObject
+                ?: return emptyList()
+            val firstPage = pagesObj.values.firstOrNull()?.takeIf { it !is JsonNull }?.jsonObject
+                ?: return emptyList()
+            if (firstPage["missing"] != null) return emptyList()
+            val wikitext = firstPage["revisions"]?.takeIf { it !is JsonNull }?.jsonArray
+                ?.firstOrNull()?.jsonObject
+                ?.get("slots")?.jsonObject
+                ?.get("main")?.jsonObject
+                ?.get("*")?.jsonPrimitive?.content
+                ?: return emptyList()
+            parseWikipediaSeriesOverviewArcs(wikitext = wikitext, maxEpisode = maxEpisode)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     suspend fun getPopularPage(
@@ -3238,4 +3374,167 @@ internal fun parseItunesTrackMetaJson(
     } catch (_: Exception) {
         Triple(null, null, null)
     }
+}
+
+internal fun parseWikipediaSeriesOverviewArcs(
+    wikitext: String,
+    maxEpisode: Int? = null,
+): List<AnimeArc> {
+    val startMatch = Regex("\\{\\{\\s*Series overview", RegexOption.IGNORE_CASE).find(wikitext)
+        ?: return emptyList()
+    var depth = 0
+    var endIdx = -1
+    var i = startMatch.range.first
+    while (i < wikitext.length - 1) {
+        val c = wikitext[i]
+        val next = wikitext[i + 1]
+        if (c == '{' && next == '{') {
+            depth++
+            i += 2
+            continue
+        }
+        if (c == '}' && next == '}') {
+            depth--
+            i += 2
+            if (depth == 0) {
+                endIdx = i - 2
+                break
+            }
+            continue
+        }
+        i++
+    }
+    if (endIdx <= startMatch.range.last) return emptyList()
+
+    val body = wikitext.substring(startMatch.range.last + 1, endIdx)
+    val fields = mutableMapOf<String, String>()
+    var paramDepth = 0
+    val token = StringBuilder()
+    fun flushToken() {
+        val raw = token.toString()
+        token.setLength(0)
+        val eq = raw.indexOf('=')
+        if (eq > 0) {
+            val key = raw.substring(0, eq).trim().lowercase()
+            val value = raw.substring(eq + 1).trim()
+            if (key.isNotEmpty() && value.isNotEmpty()) {
+                fields[key] = value
+            }
+        }
+    }
+    var j = 0
+    while (j < body.length) {
+        if (j < body.length - 1 && body[j] == '{' && body[j + 1] == '{') {
+            paramDepth++
+            token.append("{{")
+            j += 2
+            continue
+        }
+        if (j < body.length - 1 && body[j] == '}' && body[j + 1] == '}') {
+            paramDepth = (paramDepth - 1).coerceAtLeast(0)
+            token.append("}}")
+            j += 2
+            continue
+        }
+        if (j < body.length - 1 && body[j] == '[' && body[j + 1] == '[') {
+            paramDepth++
+            token.append("[[")
+            j += 2
+            continue
+        }
+        if (j < body.length - 1 && body[j] == ']' && body[j + 1] == ']') {
+            paramDepth = (paramDepth - 1).coerceAtLeast(0)
+            token.append("]]")
+            j += 2
+            continue
+        }
+        if (body[j] == '|' && paramDepth == 0) {
+            flushToken()
+        } else {
+            token.append(body[j])
+        }
+        j++
+    }
+    flushToken()
+
+    val genericNameRegex = Regex("^(?:season|part|series)\\s*\\d+$", RegexOption.IGNORE_CASE)
+    val seasonColonRegex = Regex("^#?\\s*(?:season|part|series)\\s*\\d+\\s*[:\\-–—]\\s*", RegexOption.IGNORE_CASE)
+    val leadingEpisodeNumRegex = Regex("^(\\d+)")
+    val arcs = mutableListOf<AnimeArc>()
+    var runningStart = 1
+    var index = 1
+    while (index <= 60) {
+        val rawEpCount = fields["episodes$index"] ?: break
+        val numericCount = leadingEpisodeNumRegex.find(cleanWikiMarkup(rawEpCount))
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { it > 0 }
+
+        val startEp = runningStart
+        if (maxEpisode != null && maxEpisode > 0 && startEp > maxEpisode) break
+
+        val auxName = fields["auxa$index"]?.let(::cleanWikiMarkup)?.takeIf { it.isNotBlank() }
+        val linkName = fields["link$index"]?.let { raw ->
+            val cleaned = cleanWikiMarkup(raw)
+                .substringAfter('#', cleanedOrSelf(raw))
+                .replace(Regex("\\s*\\([^)]*\\d{4}[^)]*\\)\\s*$"), "")
+                .trim()
+            if (seasonColonRegex.containsMatchIn(cleaned)) {
+                cleaned.replace(seasonColonRegex, "").trim()
+            } else {
+                ""
+            }
+        }?.takeIf { it.isNotBlank() }
+        val seasonName = fields["season$index"]?.let(::cleanWikiMarkup)
+            ?.replace(Regex("\\s*\\([^)]*\\d{4}[^)]*\\)\\s*$"), "")
+            ?.replace(seasonColonRegex, "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+        val arcName = auxName ?: linkName ?: seasonName
+        if (numericCount == null) {
+            // Ongoing final arc using a dynamic wiki template (e.g. One Piece Elbaph `{{Tmpv|...}}`)
+            if (arcName != null && !genericNameRegex.matches(arcName) && maxEpisode != null && maxEpisode >= startEp) {
+                arcs += AnimeArc(
+                    name = arcName,
+                    startEpisode = startEp,
+                    endEpisode = maxEpisode,
+                )
+            }
+            break
+        }
+
+        val endEp = runningStart + numericCount - 1
+        runningStart = endEp + 1
+
+        if (arcName != null && !genericNameRegex.matches(arcName)) {
+            val clampedEnd = if (maxEpisode != null && maxEpisode > 0) minOf(endEp, maxEpisode) else endEp
+            if (clampedEnd >= startEp) {
+                arcs += AnimeArc(
+                    name = arcName,
+                    startEpisode = startEp,
+                    endEpisode = clampedEnd,
+                )
+            }
+        }
+        index++
+    }
+    return if (arcs.size >= 2) arcs else emptyList()
+}
+
+private fun cleanedOrSelf(raw: String): String = cleanWikiMarkup(raw)
+
+private fun cleanWikiMarkup(raw: String): String {
+    return raw
+        .replace(Regex("<ref[^>]*>.*?</ref>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+        .replace(Regex("<ref[^/>]*/\\s*>", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\{\\{[^}]*\\}\\}"), "")
+        .replace(Regex("\\[\\[[^\\]|]*\\|([^\\]]+)\\]\\]"), "$1")
+        .replace(Regex("\\[\\[([^\\]]+)\\]\\]"), "$1")
+        .replace("'''", "")
+        .replace("''", "")
+        .replace("&ndash;", "–")
+        .replace("&mdash;", "—")
+        .replace("&amp;", "&")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
