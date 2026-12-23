@@ -19,12 +19,15 @@ import eu.kanade.tachiyomi.data.track.anilist.HomeTopGenre
 import eu.kanade.tachiyomi.data.track.anilist.HomeTopPeriod
 import eu.kanade.tachiyomi.data.track.anilist.canonicalContinueTitleKey
 import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
+import eu.kanade.tachiyomi.util.lang.DEFAULT_FUZZY_THRESHOLD
+import eu.kanade.tachiyomi.util.lang.bestFuzzyScore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,6 +40,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -46,7 +50,9 @@ import tachiyomi.domain.anime.interactor.GetLibraryAnime
 import tachiyomi.domain.anime.model.Anime
 import tachiyomi.domain.episode.interactor.GetEpisode
 import tachiyomi.domain.episode.interactor.GetEpisodesByAnimeId
+import tachiyomi.domain.episode.interactor.UpdateEpisode
 import tachiyomi.domain.episode.model.Episode
+import tachiyomi.domain.episode.model.EpisodeUpdate
 import tachiyomi.domain.history.interactor.GetHistory
 import tachiyomi.domain.history.interactor.RemoveHistory
 import tachiyomi.domain.history.model.HistoryWithRelations
@@ -64,6 +70,7 @@ class HomeFeedViewModel(
     private val removeHistory: RemoveHistory,
     private val getEpisode: GetEpisode,
     private val getEpisodesByAnimeId: GetEpisodesByAnimeId,
+    private val updateEpisode: UpdateEpisode,
     private val imagePrefetcher: AnilistImagePrefetcher,
 ) : ViewModel() {
 
@@ -123,6 +130,11 @@ class HomeFeedViewModel(
                 }.awaitAll().filterNotNull()
             }
         }
+        .shareIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            replay = 1,
+        )
 
     private val continueWatchingFlow = combine(
         rawContinueWatchingFlow,
@@ -608,7 +620,14 @@ class HomeFeedViewModel(
             searchState.update { it.copy(isSearching = true, error = null) }
             anilistRepository.searchAnime(query = query)
                 .onSuccess { results ->
-                    searchState.value = SearchResultsState(isSearching = false, results = results, error = null)
+                    val finalResults = if (results.isNotEmpty()) {
+                        results.sortedByDescending {
+                            bestFuzzyScore(query, it.title, it.englishTitle, it.romajiTitle)
+                        }
+                    } else {
+                        fuzzySearchFallbackFromLoadedFeed(query)
+                    }
+                    searchState.value = SearchResultsState(isSearching = false, results = finalResults, error = null)
                 }
                 .onFailure { error ->
                     searchState.update {
@@ -622,6 +641,28 @@ class HomeFeedViewModel(
         if (searchInstalledSourcesEnabled.value) {
             performInstalledSourceSearch(query, selectedExtensionSourceId.value)
         }
+    }
+
+    private fun fuzzySearchFallbackFromLoadedFeed(query: String): List<HomeAnilistAnime> {
+        val currentFeed = feedState.value.feed
+        val top = topSectionsState.value
+        val pool = buildList {
+            addAll(currentFeed.trending)
+            addAll(currentFeed.popular)
+            addAll(currentFeed.specialForYou)
+            addAll(top.topAnimes)
+            addAll(top.topMovies)
+            addAll(top.topGenreAnimes)
+        }.distinctBy { it.id }
+
+        return pool
+            .mapNotNull { anime ->
+                val score = bestFuzzyScore(query, anime.title, anime.englishTitle, anime.romajiTitle)
+                if (score >= DEFAULT_FUZZY_THRESHOLD) anime to score else null
+            }
+            .sortedByDescending { it.second }
+            .take(20)
+            .map { it.first }
     }
 
     private fun performInstalledSourceSearch(query: String, sourceId: Long?) {
@@ -771,6 +812,17 @@ class HomeFeedViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             item.relatedAnimeIds.distinct().forEach { animeId ->
                 removeHistory.await(animeId)
+                val episodeUpdates = getEpisodesByAnimeId.await(animeId)
+                    .filter { it.seen || it.lastSecondSeen > 0 }
+                    .map { ep ->
+                        EpisodeUpdate(ep.id) {
+                            seen = false
+                            lastSecondSeen = 0
+                        }
+                    }
+                if (episodeUpdates.isNotEmpty()) {
+                    updateEpisode.awaitAll(episodeUpdates)
+                }
             }
         }
     }
@@ -867,11 +919,15 @@ class HomeFeedViewModel(
                                 titleUpdates[item.normalizedTitle] = englishDisplayTitle
                             }
                             if (needsThumb) {
-                                val epThumb = runCatching {
+                                val epThumb = try {
                                     anilistRepository.getSeasonEpisodesMetadata(matched)
                                         .firstOrNull { it.number == epInt }
                                         ?.thumbnail
-                                }.getOrNull()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
                                 val url = epThumb?.takeIf { it.isNotBlank() }
                                     ?: feedState.value.heroBackdrops[matched.id]
                                     ?: matched.bannerImage?.takeIf { it.isNotBlank() }

@@ -3,7 +3,6 @@ package eu.kanade.tachiyomi.util.system
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -22,8 +21,7 @@ fun isLikelyNoInternetError(context: Context, errorMessage: String?, throwable: 
     if (throwable is UnknownHostException ||
         throwable is ConnectException ||
         throwable is NoRouteToHostException ||
-        throwable is SocketTimeoutException ||
-        throwable is IOException
+        throwable is SocketTimeoutException
     ) {
         return true
     }

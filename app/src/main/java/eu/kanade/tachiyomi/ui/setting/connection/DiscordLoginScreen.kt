@@ -52,6 +52,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -70,6 +72,14 @@ private const val DISCORD_LOGIN_URL = "$DISCORD_DOMAIN/login"
 private const val DISCORD_USER_API_URL = "$DISCORD_DOMAIN/api/v10/users/@me"
 private const val JS_TOKEN_NULL = "null"
 private const val JS_TOKEN_ERROR = "error"
+private const val JS_TOKEN_PREFIX = "__SHUSHI_DISCORD_TOKEN__:"
+
+private fun isDiscordAppUrl(url: String?): Boolean {
+    val parsed = url?.toHttpUrlOrNull() ?: return false
+    return parsed.scheme.equals("https", ignoreCase = true) &&
+        parsed.host.equals("discord.com", ignoreCase = true) &&
+        (parsed.encodedPath.startsWith("/channels/@me") || parsed.encodedPath.startsWith("/app"))
+}
 
 // From https://github.com/komikku-app/komikku/blob/master/app/src/main/java/eu/kanade/tachiyomi/ui/setting/connections/DiscordLoginScreen.kt
 @SuppressLint("SetJavaScriptEnabled")
@@ -84,54 +94,53 @@ class DiscordLoginScreen : Screen() {
         val context = LocalContext.current
 
         var currentUrl by remember { mutableStateOf(DISCORD_LOGIN_URL) }
+        val loginHandled = remember { AtomicBoolean(false) }
 
         val webViewClient = remember {
             object : AccompanistWebViewClient() {
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
-                    url?.let {
-                        if (url.contains("/channels/@me") || url.contains("/app")) {
-                            view.evaluateJavascript(
-                                """
-                                (function() {
-                                    function fallbackTokenAlert() {
-                                        // fallback to alert (kizzy's logic)
-                                        try {
-                                            var i = document.createElement('iframe');
-                                            document.body.appendChild(i);
-                                            setTimeout(function() {
-                                                try {
-                                                    var alt = i.contentWindow.localStorage.token;
-                                                    if (alt) {
-                                                        try { alt = JSON.parse(alt); } catch (_) {}
-                                                        alert(String(alt));
-                                                    } else {
-                                                        alert("$JS_TOKEN_NULL");
-                                                    }
-                                                } catch (e) {
-                                                    alert("$JS_TOKEN_ERROR");
-                                                }
-                                            }, 1000);
-                                        } catch (e) {
-                                            alert("$JS_TOKEN_ERROR");
-                                        }
-                                    }
+                    if (isDiscordAppUrl(url)) {
+                        view.evaluateJavascript(
+                            """
+                            (function() {
+                                function fallbackTokenAlert() {
+                                    // fallback to alert (kizzy's logic)
                                     try {
-                                        var token = localStorage.getItem("token");
-                                        if (token) {
-                                            try { token = JSON.parse(token); } catch (_) {}
-                                            Android.onRetrieveToken(String(token));
-                                        } else {
-                                            fallbackTokenAlert();
-                                        }
+                                        var i = document.createElement('iframe');
+                                        document.body.appendChild(i);
+                                        setTimeout(function() {
+                                            try {
+                                                var alt = i.contentWindow.localStorage.token;
+                                                if (alt) {
+                                                    try { alt = JSON.parse(alt); } catch (_) {}
+                                                    alert("$JS_TOKEN_PREFIX" + String(alt));
+                                                } else {
+                                                    alert("$JS_TOKEN_NULL");
+                                                }
+                                            } catch (e) {
+                                                alert("$JS_TOKEN_ERROR");
+                                            }
+                                        }, 1000);
                                     } catch (e) {
+                                        alert("$JS_TOKEN_ERROR");
+                                    }
+                                }
+                                try {
+                                    var token = localStorage.getItem("token");
+                                    if (token) {
+                                        try { token = JSON.parse(token); } catch (_) {}
+                                        Android.onRetrieveToken(String(token));
+                                    } else {
                                         fallbackTokenAlert();
                                     }
-                                })();
-                                """.trimIndent(),
-                                null,
-                            )
-                        }
+                                } catch (e) {
+                                    fallbackTokenAlert();
+                                }
+                            })();
+                            """.trimIndent(),
+                            null,
+                        )
                     }
                 }
 
@@ -174,12 +183,18 @@ class DiscordLoginScreen : Screen() {
                     message: String,
                     result: JsResult,
                 ): Boolean {
-                    if (message != JS_TOKEN_NULL && message != JS_TOKEN_ERROR) {
+                    if (isDiscordAppUrl(url) &&
+                        message.startsWith(JS_TOKEN_PREFIX) &&
+                        loginHandled.compareAndSet(false, true)
+                    ) {
+                        val extracted = message.removePrefix(JS_TOKEN_PREFIX)
                         scope.launch {
-                            val ok = verifyAndLogin(message, context)
+                            val ok = verifyAndLogin(extracted, context)
                             if (ok) {
                                 view.loadUrl("about:blank")
                                 navigator.pop()
+                            } else {
+                                loginHandled.set(false)
                             }
                         }
                     }
@@ -261,12 +276,18 @@ class DiscordLoginScreen : Screen() {
                             @Suppress("unused")
                             @JavascriptInterface
                             fun onRetrieveToken(token: String) {
-                                if (token != JS_TOKEN_NULL && token != JS_TOKEN_ERROR) {
+                                if (token != JS_TOKEN_NULL &&
+                                    token != JS_TOKEN_ERROR &&
+                                    isDiscordAppUrl(currentUrl) &&
+                                    loginHandled.compareAndSet(false, true)
+                                ) {
                                     scope.launch {
                                         val ok = verifyAndLogin(token, context)
                                         if (ok) {
                                             webView.loadUrl("about:blank")
                                             navigator.pop()
+                                        } else {
+                                            loginHandled.set(false)
                                         }
                                     }
                                 }
@@ -298,6 +319,8 @@ class DiscordLoginScreen : Screen() {
                     val obj = appCtx.appGraph.json.parseToJsonElement(body).jsonObject
                     obj["username"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content ?: "Discord"
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }

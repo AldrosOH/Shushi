@@ -114,7 +114,7 @@ internal fun computeWatchTimeSummary(
     for (anime in entries) {
         val windowEpisodes = anime.episodes.filter { ep ->
             val watchedMs = episodeWatchedMs(ep)
-            watchedMs > 0L && (ep.seenAtMs == null || ep.seenAtMs >= cutoffMs)
+            watchedMs > 0L && ep.seenAtMs != null && ep.seenAtMs >= cutoffMs
         }
         if (windowEpisodes.isEmpty()) continue
 

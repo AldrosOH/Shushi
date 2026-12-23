@@ -377,37 +377,48 @@ class AnilistDiscoveryRepository(
             .build()
     }
 
+    private fun <K, V> boundedMap(maxSize: Int): MutableMap<K, V> {
+        return java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<K, V>(minOf(maxSize, 64), 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean {
+                    return size > maxSize
+                }
+            },
+        )
+    }
+
     private val cacheMutex = Mutex()
     private var feedCache: HomeAnilistFeed? = null
-    private val detailCache = mutableMapOf<Int, AnilistMediaDetail>()
+    private val detailCache = boundedMap<Int, AnilistMediaDetail>(120)
     private val mediaDetailInFlight = ConcurrentHashMap<Int, CompletableDeferred<Result<AnilistMediaDetail>>>()
-    private val kitsuEpisodesCache = ConcurrentHashMap<Int, List<KitsuEpisodeMeta>>()
-    private val kitsuAnimeIdCache = ConcurrentHashMap<Int, String>()
-    private val aniZipMappingCache = ConcurrentHashMap<Int, OptionalJsonObject>()
+    private val kitsuEpisodesCache = boundedMap<Int, List<KitsuEpisodeMeta>>(120)
+    private val kitsuAnimeIdCache = boundedMap<Int, String>(250)
+    private val aniZipMappingCache = boundedMap<Int, OptionalJsonObject>(150)
     private val aniZipInFlight = ConcurrentHashMap<Int, CompletableDeferred<JsonObject?>>()
     private val seasonChainNodeCache =
-        ConcurrentHashMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>()
-    private val tvdbLogoCache = ConcurrentHashMap<Int, String>()
-    private val anipmArtCache = ConcurrentHashMap<Int, AnipmArtResult>()
+        boundedMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>(250)
+    private val tvdbLogoCache = boundedMap<Int, String>(250)
+    private val anipmArtCache = boundedMap<Int, AnipmArtResult>(250)
     private val anipmInFlight = ConcurrentHashMap<Int, CompletableDeferred<AnipmArtResult?>>()
-    private val animeArcsCache = ConcurrentHashMap<Int, List<AnimeArc>>()
-    private val imdbIdCache = ConcurrentHashMap<Int, String>()
-    private val detailBannerCache = ConcurrentHashMap<Int, String>()
-    private val seasonBannerCache = ConcurrentHashMap<Int, String>()
-    private val knownAnimeMetaCache = ConcurrentHashMap<Int, HomeAnilistAnime>()
-    private val jikanPosterCache = ConcurrentHashMap<Int, String>()
-    private val tvMazePosterCache = ConcurrentHashMap<Int, String>()
-    private val tvMazeBackdropCache = ConcurrentHashMap<Int, String>()
-    private val itunesTrackCache = ConcurrentHashMap<String, Triple<String?, String?, Long?>>()
-    private val animeThemesCache = ConcurrentHashMap<Int, List<AnimeThemeSong>>()
+    private val animeArcsCache = boundedMap<Int, List<AnimeArc>>(150)
+    private val imdbIdCache = boundedMap<Int, String>(250)
+    private val detailBannerCache = boundedMap<Int, String>(250)
+    private val seasonBannerCache = boundedMap<Int, String>(250)
+    private val knownAnimeMetaCache = boundedMap<Int, HomeAnilistAnime>(400)
+    private val jikanPosterCache = boundedMap<Int, String>(250)
+    private val jikanFillerCache = boundedMap<Int, Map<Int, Pair<Boolean, Boolean>>>(150)
+    private val tvMazePosterCache = boundedMap<Int, String>(250)
+    private val tvMazeBackdropCache = boundedMap<Int, String>(250)
+    private val itunesTrackCache = boundedMap<String, Triple<String?, String?, Long?>>(300)
+    private val animeThemesCache = boundedMap<Int, List<AnimeThemeSong>>(150)
     private val animeThemesInFlight = ConcurrentHashMap<Int, CompletableDeferred<List<AnimeThemeSong>>>()
     private val logoMissUntil = ConcurrentHashMap<Int, Long>()
     private val logoBatchInFlight = ConcurrentHashMap.newKeySet<Int>()
-    private val taizenHeroAssetsCache = ConcurrentHashMap<Int, TaizenHeroAssets>()
+    private val taizenHeroAssetsCache = boundedMap<Int, TaizenHeroAssets>(250)
     private val taizenInFlight = ConcurrentHashMap<Int, CompletableDeferred<Pair<TaizenHeroAssets?, String?>>>()
     private val topSectionCache = ConcurrentHashMap<Pair<Boolean, HomeTopPeriod>, List<HomeAnilistAnime>>()
     private val topGenreCache = ConcurrentHashMap<Pair<HomeTopGenre, HomeGenreSource>, List<HomeAnilistAnime>>()
-    private val canonicalMatchCache = ConcurrentHashMap<String, OptionalAnilistMatch>()
+    private val canonicalMatchCache = boundedMap<String, OptionalAnilistMatch>(300)
 
     private data class OptionalAnilistMatch(val anime: HomeAnilistAnime?)
     private data class OptionalJsonObject(val obj: JsonObject?)
@@ -1123,6 +1134,81 @@ class AnilistDiscoveryRepository(
         return tvMazeMain
     }
 
+    /**
+     * Fetches episode filler/recap flags from MyAnimeList episode pages keyed by episode number.
+     * Value is `isFiller to isRecap`. Only episodes with at least one flag true are stored.
+     * Calls [onChunk] immediately as each 100-episode page loads so badges appear progressively.
+     */
+    suspend fun getEpisodeFillerFlags(
+        idMal: Int?,
+        onChunk: (Map<Int, Pair<Boolean, Boolean>>) -> Unit = {},
+    ): Map<Int, Pair<Boolean, Boolean>> = withContext(Dispatchers.IO) {
+        if (idMal == null || idMal <= 0) return@withContext emptyMap()
+        jikanFillerCache[idMal]?.let { cached ->
+            if (cached.isNotEmpty()) onChunk(cached)
+            return@withContext cached
+        }
+
+        val result = mutableMapOf<Int, Pair<Boolean, Boolean>>()
+        val client = metadataClient.newBuilder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        var succeeded = false
+        val desktopHeaders = Headers.headersOf(
+            "User-Agent",
+            DESKTOP_CHROME_UA,
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language",
+            "en-US,en;q=0.9",
+        )
+        try {
+            var offset = 0
+            val maxOffset = 1400
+            while (offset <= maxOffset) {
+                if (offset > 0) kotlinx.coroutines.delay(250L)
+                val url = "https://myanimelist.net/anime/$idMal/_/episode?offset=$offset"
+                val html = client.newCall(GET(url, desktopHeaders))
+                    .awaitSuccess()
+                    .use { it.body.string() }
+                val rows = org.jsoup.Jsoup.parse(html).select("tr.episode-list-data")
+                if (rows.isEmpty()) break
+                succeeded = true
+                val pageChunk = mutableMapOf<Int, Pair<Boolean, Boolean>>()
+                for (row in rows) {
+                    val numText = row.selectFirst("td.episode-number")?.attr("data-raw")
+                        ?: row.selectFirst("td.episode-number")?.text()?.trim()
+                    val epNum = numText?.toIntOrNull() ?: continue
+                    val badges = row.select("span.icon-episode-type-bg").map { it.text().trim().lowercase() }
+                    if (badges.isEmpty()) continue
+                    val isFiller = badges.any { it.contains("filler") }
+                    val isRecap = badges.any { it.contains("recap") }
+                    if (isFiller || isRecap) {
+                        val pair = isFiller to isRecap
+                        result[epNum] = pair
+                        pageChunk[epNum] = pair
+                    }
+                }
+                if (pageChunk.isNotEmpty()) {
+                    onChunk(pageChunk)
+                }
+                if (rows.size < 100) break
+                offset += 100
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Leave uncached on transient failure so it can retry later
+        }
+
+        if (succeeded) {
+            jikanFillerCache[idMal] = result
+        }
+        result
+    }
+
     private suspend fun fetchJikanPosterUrlFast(malId: Int): String? {
         jikanPosterCache[malId]?.let { return it }
         return try {
@@ -1544,12 +1630,11 @@ class AnilistDiscoveryRepository(
                         url = "https://taizen.moe/api/graphql",
                         body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
                     )
-                    val bodyStr = metadataClient.newCall(request).awaitSuccess().body.string()
+                    val bodyStr = metadataClient.newCall(request).awaitSuccess().use { it.body.string() }
                     val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
                         ?.takeIf { it !is JsonNull }
                         ?.jsonObject
-                    missing.associate { anime ->
-                        val idx = missing.indexOf(anime)
+                    missing.withIndex().associate { (idx, anime) ->
                         val byIdObj = dataObj?.get("a$idx")?.takeIf { it !is JsonNull }?.jsonObject
                         val byMalObj = dataObj?.get("b$idx")?.takeIf { it !is JsonNull }?.jsonObject
                         anime.id to (byIdObj to byMalObj)
@@ -2416,7 +2501,7 @@ class AnilistDiscoveryRepository(
                 url = "https://taizen.moe/api/graphql",
                 body = payload.toRequestBody("application/json; charset=utf-8".toMediaType()),
             )
-            val bodyStr = kitsuClient.newCall(request).awaitSuccess().body.string()
+            val bodyStr = kitsuClient.newCall(request).awaitSuccess().use { it.body.string() }
             val dataObj = json.parseToJsonElement(bodyStr).jsonObject["data"]
                 ?.takeIf { it !is JsonNull }
                 ?.jsonObject

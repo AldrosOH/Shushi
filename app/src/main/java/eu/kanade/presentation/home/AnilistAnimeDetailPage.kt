@@ -70,6 +70,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -165,6 +167,8 @@ fun AnilistAnimeDetailPage(
     onSelectTab: (DetailTab) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onSelectArc: (Int?) -> Unit = {},
+    onToggleSkipFillers: () -> Unit = {},
+    onConsumeFillerSkipNotice: () -> Unit = {},
     onSelectMusicSeason: (Int?) -> Unit = {},
     onEpisodeVisible: (Int) -> Unit = {},
     onResolveMusicVideoUrl: suspend (AnimeThemeSong) -> String? = { null },
@@ -208,6 +212,14 @@ fun AnilistAnimeDetailPage(
         if (!errorMsg.isNullOrBlank()) {
             snackbarHostState.showSnackbar(errorMsg)
             playbackManager.clearError()
+        }
+    }
+
+    LaunchedEffect(state.fillerSkipNotice) {
+        val notice = state.fillerSkipNotice
+        if (!notice.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(notice)
+            onConsumeFillerSkipNotice()
         }
     }
 
@@ -305,11 +317,17 @@ fun AnilistAnimeDetailPage(
                         selectedArc,
                         sortNewestFirst,
                         episodeSearchQuery,
+                        state.skipFillers,
                     ) {
-                        val arcFiltered = if (selectedArc == null) {
-                            state.episodes
+                        val fillerFiltered = if (state.skipFillers) {
+                            state.episodes.filterNot { it.isFiller }
                         } else {
-                            state.episodes.filter { ep ->
+                            state.episodes
+                        }
+                        val arcFiltered = if (selectedArc == null) {
+                            fillerFiltered
+                        } else {
+                            fillerFiltered.filter { ep ->
                                 ep.number in selectedArc.startEpisode..selectedArc.endEpisode
                             }
                         }
@@ -436,6 +454,43 @@ fun AnilistAnimeDetailPage(
                                             onToggleSort = { sortNewestFirst = !sortNewestFirst },
                                             onToggleGridMode = { isEpisodeGridMode = !isEpisodeGridMode },
                                         )
+                                    }
+                                    if (state.hasFillerEpisodes) {
+                                        item(key = "episodes_filler_toggle_row") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable(onClick = onToggleSkipFillers)
+                                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Column {
+                                                    Text(
+                                                        text = "Fillers",
+                                                        color = Color.White,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                    Text(
+                                                        text = if (state.skipFillers) "Skipping filler episodes" else "Showing filler episodes",
+                                                        color = HomeTextSecondary,
+                                                        fontSize = 12.sp,
+                                                    )
+                                                }
+                                                Switch(
+                                                    checked = state.skipFillers,
+                                                    onCheckedChange = { onToggleSkipFillers() },
+                                                    colors = SwitchDefaults.colors(
+                                                        checkedThumbColor = Color(0xFF12141B),
+                                                        checkedTrackColor = Color.White,
+                                                        uncheckedThumbColor = Color(0xFFE0E2E8),
+                                                        uncheckedTrackColor = Color(0xFF282A30),
+                                                        uncheckedBorderColor = Color.White.copy(alpha = 0.16f),
+                                                    ),
+                                                )
+                                            }
+                                        }
                                     }
                                     if (isEpisodeGridMode) {
                                         val gridCols = if (isWide) 9 else 6
@@ -1232,7 +1287,7 @@ private fun YouTubeNativeTrailerWebView(
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.cacheMode = WebSettings.LOAD_DEFAULT
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.userAgentString = settings.userAgentString
                 .replace("; wv)", ")")
                 .replace("Version/4.0 ", "")
@@ -1241,14 +1296,27 @@ private fun YouTubeNativeTrailerWebView(
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?,
-                ): Boolean = false
+                ): Boolean {
+                    val uri = request?.url ?: return true
+                    val host = uri.host?.lowercase().orEmpty()
+                    val isAllowed = uri.scheme.equals("https", ignoreCase = true) && (
+                        host == "www.youtube.com" ||
+                            host == "youtube.com" ||
+                            host == "www.youtube-nocookie.com" ||
+                            host == "youtu.be"
+                        )
+                    return !isAllowed
+                }
             }
         }
     }
 
     DisposableEffect(videoId) {
-        val embedUrl = "https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
-        webView.loadUrl(embedUrl, mapOf("Referer" to "https://anilist.co/"))
+        val isValidVideoId = videoId.matches(Regex("^[A-Za-z0-9_-]{6,20}$"))
+        if (isValidVideoId) {
+            val embedUrl = "https://www.youtube.com/embed/$videoId?autoplay=1&playsinline=1&rel=0"
+            webView.loadUrl(embedUrl, mapOf("Referer" to "https://anilist.co/"))
+        }
         onDispose {
             webView.stopLoading()
             webView.destroy()
@@ -1268,26 +1336,6 @@ private fun YouTubeNativeTrailerWebView(
                 .padding(top = 8.dp, end = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Surface(
-                onClick = {
-                    val intent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse("https://www.youtube.com/watch?v=$videoId"),
-                    )
-                    runCatching { context.startActivity(intent) }
-                },
-                shape = CircleShape,
-                color = Color(0xCC12141B),
-                border = BorderStroke(1.dp, DetailButtonBorder),
-            ) {
-                Text(
-                    text = stringResource(AMMR.strings.detail_open_youtube),
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
-            }
             Surface(
                 onClick = onClose,
                 shape = CircleShape,
@@ -1903,10 +1951,10 @@ private fun KurosawEpisodeGridRow(
                         ep.isUnreleased -> Color(0xFF1D1F25)
                         else -> Color(0xFF33353B)
                     },
-                    border = if (isSelected) {
-                        BorderStroke(1.2.dp, Color.White.copy(alpha = 0.7f))
-                    } else {
-                        null
+                    border = when {
+                        isSelected -> BorderStroke(1.2.dp, Color.White.copy(alpha = 0.7f))
+                        ep.isFiller -> BorderStroke(1.2.dp, Color(0xFFFFD635))
+                        else -> null
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -2502,6 +2550,23 @@ private fun KurosawEpisodeRowCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+
+            // Top-left flush FILLER corner badge matching rgb(255, 214, 53)
+            if (episode.isFiller) {
+                Surface(
+                    shape = RoundedCornerShape(bottomEnd = 8.dp),
+                    color = Color(0xFFFFD635),
+                    modifier = Modifier.align(Alignment.TopStart),
+                ) {
+                    Text(
+                        text = "FILLER",
+                        color = Color(0xFF141100),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+            }
 
             // Bottom-right duration badge
             episode.durationText?.let { dur ->

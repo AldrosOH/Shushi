@@ -11,6 +11,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media.app.NotificationCompat.MediaStyle
@@ -81,10 +82,21 @@ class AnimeThemePlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Must invoke startForeground right away on Android 12+ before handling actions
-        val song = AnimeThemePlaybackManager.currentSong
-        if (song == null && intent?.action != ACTION_STOP) {
+        val initialSong = AnimeThemePlaybackManager.currentSong
+        if (initialSong == null && intent?.action != ACTION_STOP) {
             promoteEmptyForegroundAndStop()
             return START_NOT_STICKY
+        }
+
+        // Promote to foreground immediately so Android 12+ FGS timeouts never trigger
+        val initialNotification = buildMediaNotification()
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                Notifications.ID_THEME_PLAYER,
+                initialNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
         }
 
         when (intent?.action) {
@@ -92,7 +104,8 @@ class AnimeThemePlaybackService : Service() {
             ACTION_PREV -> AnimeThemePlaybackManager.skipPrevious()
             ACTION_NEXT -> AnimeThemePlaybackManager.skipNext()
             ACTION_STOP -> {
-                promoteEmptyForegroundAndStop()
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
                 AnimeThemePlaybackManager.stop()
                 return START_NOT_STICKY
             }
@@ -100,7 +113,8 @@ class AnimeThemePlaybackService : Service() {
 
         val current = AnimeThemePlaybackManager.currentSong
         if (current == null) {
-            promoteEmptyForegroundAndStop()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
             return START_NOT_STICKY
         }
 
@@ -113,12 +127,9 @@ class AnimeThemePlaybackService : Service() {
 
         updateSessionMetadataAndState()
         val notification = buildMediaNotification()
-        ServiceCompat.startForeground(
-            this,
-            Notifications.ID_THEME_PLAYER,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-        )
+        runCatching {
+            NotificationManagerCompat.from(this).notify(Notifications.ID_THEME_PLAYER, notification)
+        }
         return START_NOT_STICKY
     }
 
@@ -161,12 +172,10 @@ class AnimeThemePlaybackService : Service() {
                     cachedArtBitmap = loaded
                     updateSessionMetadataAndState()
                     val notification = buildMediaNotification()
-                    ServiceCompat.startForeground(
-                        this@AnimeThemePlaybackService,
-                        Notifications.ID_THEME_PLAYER,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                    )
+                    runCatching {
+                        NotificationManagerCompat.from(this@AnimeThemePlaybackService)
+                            .notify(Notifications.ID_THEME_PLAYER, notification)
+                    }
                 }
             }
         }
@@ -316,7 +325,9 @@ class AnimeThemePlaybackService : Service() {
             val intent = Intent(context, AnimeThemePlaybackService::class.java).apply {
                 action = ACTION_SYNC
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {

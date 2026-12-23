@@ -2793,13 +2793,48 @@ class PlayerViewModel(
      * Load next or previous episode
      */
     fun nextEpisode(next: Boolean, autoplay: Boolean = false) {
+        val playlist = stateData.value.currentPlaylist
         val currentIndex = stateData.value.currentPlaylistIndex
-        val newIndex = if (next) currentIndex + 1 else currentIndex - 1
+        val step = if (next) 1 else -1
+        var newIndex = currentIndex + step
 
-        if (newIndex !in stateData.value.currentPlaylist.indices) return
-        val episodeId = stateData.value.currentPlaylist.getOrNull(newIndex)?.id ?: return
+        if (newIndex !in playlist.indices) return
 
-        changeEpisode(episodeId, autoplay)
+        var skippedCount = 0
+        var firstSkippedNumber: Int? = null
+        if (FillerSkipState.skipFillersEnabled) {
+            while (newIndex in playlist.indices) {
+                val candidate = playlist[newIndex]
+                val isFiller = candidate.fillermark || FillerSkipState.isFillerEpisode(candidate.episodeNumber)
+                if (!isFiller) break
+                if (firstSkippedNumber == null) {
+                    firstSkippedNumber = candidate.episodeNumber.toInt()
+                }
+                skippedCount++
+                newIndex += step
+            }
+            if (newIndex !in playlist.indices) {
+                viewModelScope.launch {
+                    _eventFlow.emit(Event.ToastString("No more non-filler episodes"))
+                }
+                return
+            }
+        }
+
+        val targetEpisode = playlist.getOrNull(newIndex) ?: return
+        if (skippedCount > 0) {
+            val targetNum = targetEpisode.episodeNumber.toInt()
+            val message = if (skippedCount == 1 && firstSkippedNumber != null) {
+                "Skipping filler (Ep $firstSkippedNumber) → Ep $targetNum"
+            } else {
+                "Skipping $skippedCount filler episodes → Ep $targetNum"
+            }
+            viewModelScope.launch {
+                _eventFlow.emit(Event.ToastString(message))
+            }
+        }
+
+        changeEpisode(targetEpisode.id, autoplay)
     }
 
     /**

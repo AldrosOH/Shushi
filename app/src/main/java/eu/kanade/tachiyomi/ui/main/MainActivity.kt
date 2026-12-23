@@ -417,15 +417,17 @@ class MainActivity : BaseActivity() {
                 val animeId = savedInstanceState?.getLong(SAVED_STATE_ANIME_KEY)
                 val episodeId = savedInstanceState?.getLong(SAVED_STATE_EPISODE_KEY)
 
-                if (animeId != null && episodeId != null) {
-                    runBlocking {
+                val appContext = this.applicationContext
+                val resultData = result.data
+                lifecycleScope.launch(Dispatchers.IO) {
+                    if (animeId != null && episodeId != null) {
                         externalIntents.initAnime(animeId, episodeId)
                     }
-                }
 
-                // AM (DISCORD_RPC) -->
-                externalIntents.onActivityResult(this.applicationContext, result.data)
-                // <-- AM (DISCORD_RPC)
+                    // AM (DISCORD_RPC) -->
+                    externalIntents.onActivityResult(appContext, resultData)
+                    // <-- AM (DISCORD_RPC)
+                }
             }
         }
         // <-- AY

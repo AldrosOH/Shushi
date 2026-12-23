@@ -476,7 +476,13 @@ class AnimeViewModel(
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     val anime = getAnimeAndEpisodesAndSeasons.awaitAnime(animeId)
-                    val existingTracks = runCatching { getTracks.await(animeId) }.getOrDefault(emptyList())
+                    val existingTracks = try {
+                        getTracks.await(animeId)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
                     val aniListTrackId = existingTracks
                         .firstOrNull { it.trackerId == trackerManager.aniList.id && it.remoteId > 0L }
                         ?.remoteId

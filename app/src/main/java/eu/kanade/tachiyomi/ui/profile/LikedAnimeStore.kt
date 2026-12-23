@@ -57,6 +57,9 @@ class LikedAnimeStore(
     private val uiPreferences: UiPreferences,
     private val json: Json,
 ) {
+    private val lock = Any()
+    @Volatile
+    private var lastDecodeFailed = false
     private val _liked = MutableStateFlow(decode(uiPreferences.likedAnimeJson.get()))
     val liked: StateFlow<List<LikedAnimeEntry>> = _liked.asStateFlow()
 
@@ -69,7 +72,7 @@ class LikedAnimeStore(
         }
     }
 
-    fun toggleLikeLocalAnime(anime: Anime): Boolean {
+    fun toggleLikeLocalAnime(anime: Anime): Boolean = synchronized(lock) {
         val norm = canonicalContinueTitleKey(anime.title)
         val key = norm.ifEmpty { "local_${anime.id}" }
         val current = _liked.value.toMutableList()
@@ -96,10 +99,10 @@ class LikedAnimeStore(
             added = true
         }
         save(current)
-        return added
+        added
     }
 
-    fun toggleLike(anime: HomeAnilistAnime): Boolean {
+    fun toggleLike(anime: HomeAnilistAnime): Boolean = synchronized(lock) {
         val norm = canonicalContinueTitleKey(anime.title)
         val key = norm.ifEmpty { "al_${anime.id}" }
         val current = _liked.value.toMutableList()
@@ -129,10 +132,10 @@ class LikedAnimeStore(
             added = true
         }
         save(current)
-        return added
+        added
     }
 
-    fun removeLike(key: String) {
+    fun removeLike(key: String) = synchronized(lock) {
         val current = _liked.value.filterNot { it.key == key }
         save(current)
     }
@@ -140,14 +143,25 @@ class LikedAnimeStore(
     private fun save(entries: List<LikedAnimeEntry>) {
         val sorted = entries.sortedByDescending { it.likedAtMs }
         _liked.value = sorted
+        if (lastDecodeFailed) {
+            // Preserve the unreadable raw preference rather than wiping user data silently
+            return
+        }
         uiPreferences.likedAnimeJson.set(json.encodeToString(sorted))
     }
 
     private fun decode(raw: String): List<LikedAnimeEntry> {
+        if (raw.isBlank()) {
+            lastDecodeFailed = false
+            return emptyList()
+        }
         return try {
-            json.decodeFromString<List<LikedAnimeEntry>>(raw)
+            val decoded = json.decodeFromString<List<LikedAnimeEntry>>(raw)
                 .sortedByDescending { it.likedAtMs }
+            lastDecodeFailed = false
+            decoded
         } catch (_: Exception) {
+            lastDecodeFailed = true
             emptyList()
         }
     }

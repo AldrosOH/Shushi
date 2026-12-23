@@ -212,16 +212,21 @@ class MPVPlayer(
     private fun buildAnime4kShaderList(mode: Anime4kMode): String {
         if (mode == Anime4kMode.OFF) return ""
         return mode.shaderFiles
-            .map { File(shadersDir, it).absolutePath }
-            .joinToString(":")
+            .map { File(shadersDir, it) }
+            .filter { it.isFile && it.length() > 0L }
+            .joinToString(":") { it.absolutePath }
     }
 
+    private val mpvLifecycleLock = Any()
+
     fun applyAnime4kMode(mode: Anime4kMode) {
-        if (isExiting) return
-        try {
-            mpv.setPropertyString("glsl-shaders", buildAnime4kShaderList(mode))
-        } catch (e: Exception) {
-            logcat(TAG, LogPriority.ERROR) { "Failed to apply Anime4K mode $mode: ${e.message}" }
+        synchronized(mpvLifecycleLock) {
+            if (isExiting) return
+            try {
+                mpv.setPropertyString("glsl-shaders", buildAnime4kShaderList(mode))
+            } catch (e: Exception) {
+                logcat(TAG, LogPriority.ERROR) { "Failed to apply Anime4K mode $mode: ${e.message}" }
+            }
         }
     }
 
@@ -355,7 +360,7 @@ class MPVPlayer(
             if (isExiting) return@post
             when (eventId) {
                 MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> _eventFlow.tryEmit(Event.FileLoaded)
-                MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> isExiting = false
+                MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> Unit
                 MPV.mpvEvent.MPV_EVENT_END_FILE -> _eventFlow.tryEmit(Event.EndFile(data))
             }
         }
@@ -459,18 +464,20 @@ class MPVPlayer(
     }
 
     fun release() {
-        if (isExiting) return
-        isExiting = true
+        synchronized(mpvLifecycleLock) {
+            if (isExiting) return
+            isExiting = true
 
-        audioFocusRequest?.let {
-            AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
+            audioFocusRequest?.let {
+                AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
+            }
+            audioFocusRequest = null
+
+            handler.removeCallbacksAndMessages(null)
+            mpv.removeObserver(this)
+            mpv.removeLogObserver(this)
+            mpv.close()
         }
-        audioFocusRequest = null
-
-        handler.removeCallbacksAndMessages(null)
-        mpv.removeObserver(this)
-        mpv.removeLogObserver(this)
-        mpv.close()
     }
 
     sealed interface Event {

@@ -35,7 +35,8 @@ class GetApplicationRelease(
         return if (isPreview) {
             // Preview builds: based on releases in "animiruorg/Animiru-preview" repo
             // tagged as something like "r1234"
-            newVersion.toInt() > commitCount
+            val newCommit = newVersion.toIntOrNull() ?: return false
+            newCommit > commitCount
         } else {
             // Release builds: based on releases in "animiruorg/Animiru" repo
             // tagged as something like "v0.1.2"

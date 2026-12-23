@@ -27,6 +27,7 @@ import okhttp3.WebSocketListener
 import tachiyomi.core.common.util.system.logcat
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -58,15 +59,23 @@ open class DiscordWebSocketImpl(
         .build()
 
     @Volatile
-    private var webSocket: WebSocket? = client.newWebSocket(request, Listener())
+    private var webSocket: WebSocket? = null
 
     @Volatile
     private var isClosing = false
 
+    @Volatile
+    private var reconnectAttempts = 0
+
     private val connectionState = MutableStateFlow(false)
 
-    override val coroutineContext: CoroutineContext
-        get() = SupervisorJob() + Dispatchers.Default
+    private val socketJob = SupervisorJob()
+
+    override val coroutineContext: CoroutineContext = socketJob + Dispatchers.Default
+
+    init {
+        webSocket = client.newWebSocket(request, Listener())
+    }
 
     private fun sendIdentify() {
         val response = Identity.Response(
@@ -101,6 +110,11 @@ open class DiscordWebSocketImpl(
         }
         webSocket?.close(4000, "Interrupt")
         connectionState.update { false }
+        socketJob.cancel()
+        runCatching {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
     }
 
     override suspend fun sendActivity(presence: Presence) {
@@ -128,20 +142,25 @@ open class DiscordWebSocketImpl(
             logcat(LogPriority.INFO) { "Discord PRESENCE_UPDATE sent=$sent (activities=$activityCount)" }
         } catch (e: TimeoutCancellationException) {
             logcat(LogPriority.ERROR, e) { "Timeout waiting for Discord connection - skipping activity update" }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Error sending Discord activity" }
         }
     }
 
     inner class Listener : WebSocketListener() {
+        @Volatile
         private var seq: Int? = null
         private var heartbeatInterval: Long = 41_250L
 
-        var scope = CoroutineScope(coroutineContext)
+        private var heartbeatJob = SupervisorJob(socketJob)
+        var scope = CoroutineScope(heartbeatJob + Dispatchers.Default)
 
         private fun startHeartbeatLoop(sendIdentify: Boolean) {
-            scope.cancel()
-            scope = CoroutineScope(coroutineContext)
+            heartbeatJob.cancel()
+            heartbeatJob = SupervisorJob(socketJob)
+            scope = CoroutineScope(heartbeatJob + Dispatchers.Default)
             scope.launch {
                 while (isActive) {
                     delay(heartbeatInterval.milliseconds)
@@ -152,19 +171,34 @@ open class DiscordWebSocketImpl(
             if (sendIdentify) sendIdentify()
         }
 
+        private fun scheduleReconnect() {
+            if (isClosing) return
+            val attempt = ++reconnectAttempts
+            if (attempt > MAX_RECONNECT_ATTEMPTS) {
+                logcat(LogPriority.ERROR) { "Discord ws reached max reconnect attempts ($MAX_RECONNECT_ATTEMPTS)" }
+                return
+            }
+            val backoffSeconds = (2L shl (attempt - 1).coerceAtMost(4)).coerceAtMost(30L)
+            launch {
+                delay(backoffSeconds.seconds)
+                if (!isClosing) {
+                    this@DiscordWebSocketImpl.webSocket = client.newWebSocket(request, Listener())
+                }
+            }
+        }
+
         override fun onOpen(webSocket: WebSocket, response: Response) {
             logcat(LogPriority.INFO) { "Discord ws opened (${response.code})" }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
-            logcat(LogPriority.DEBUG) { "Discord ws - Message: $text" }
-
             val map = try {
                 json.decodeFromString<Res>(text)
             } catch (e: Exception) {
-                logcat(LogPriority.WARN, e) { "Failed to decode Discord ws payload: ${text.take(200)}" }
+                logcat(LogPriority.WARN, e) { "Failed to decode Discord ws payload (len=${text.length})" }
                 return
             }
+            logcat(LogPriority.DEBUG) { "Discord ws - op=${map.op}, t=${map.t}" }
             if (map.s != null) {
                 seq = map.s
             }
@@ -178,6 +212,7 @@ open class DiscordWebSocketImpl(
                     startHeartbeatLoop(sendIdentify = true)
                 }
                 OpCode.DISPATCH.value -> if (map.t == "READY" || map.t == "RESUMED") {
+                    reconnectAttempts = 0
                     logcat(LogPriority.INFO) { "Discord ws ${map.t} received" }
                     connectionState.update { true }
                 }
@@ -192,37 +227,34 @@ open class DiscordWebSocketImpl(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             connectionState.update { false }
-            scope.cancel()
+            heartbeatJob.cancel()
             if (code == 4004) {
+                val wasClosing = isClosing
                 isClosing = true
-                logcat(LogPriority.ERROR) { "Discord ws auth failed ($code): $reason" }
-                onAuthFailed()
+                logcat(LogPriority.ERROR) { "Discord ws auth failed ($code): $reason (wasClosing=$wasClosing)" }
+                if (!wasClosing) {
+                    onAuthFailed()
+                }
                 return
             }
             if (!isClosing) {
                 logcat(LogPriority.WARN) { "Discord ws server closed ($code): $reason - reconnecting" }
-                launch {
-                    delay(2.seconds)
-                    if (!isClosing) {
-                        this@DiscordWebSocketImpl.webSocket = client.newWebSocket(request, Listener())
-                    }
-                }
+                scheduleReconnect()
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             logcat(LogPriority.WARN, t) { "Discord ws failure (${response?.code}): ${t.message}" }
             connectionState.update { false }
-            scope.cancel()
+            heartbeatJob.cancel()
             if (t.message != "Interrupt" && !isClosing) {
-                launch {
-                    delay(2.seconds)
-                    if (!isClosing) {
-                        this@DiscordWebSocketImpl.webSocket = client.newWebSocket(request, Listener())
-                    }
-                }
+                scheduleReconnect()
             }
         }
+    }
+
+    companion object {
+        private const val MAX_RECONNECT_ATTEMPTS = 8
     }
 }
 // <-- AM (DISCORD_RPC)

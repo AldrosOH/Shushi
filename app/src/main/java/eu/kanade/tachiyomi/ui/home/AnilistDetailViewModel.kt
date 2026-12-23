@@ -22,6 +22,7 @@ import eu.kanade.tachiyomi.data.track.anilist.KitsuEpisodeMeta
 import eu.kanade.tachiyomi.data.track.anilist.getAiredEpisodes
 import eu.kanade.tachiyomi.data.track.anilist.isPlaceholderEpisodeTitle
 import eu.kanade.tachiyomi.data.track.anilist.isSequelSeasonTitle
+import eu.kanade.tachiyomi.ui.player.FillerSkipState
 import eu.kanade.tachiyomi.ui.profile.LikedAnimeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +68,8 @@ data class DetailEpisodeUi(
     val airDateText: String? = null,
     val isUnreleased: Boolean = false,
     val airingAtEpochSec: Long? = null,
+    val isFiller: Boolean = false,
+    val isRecap: Boolean = false,
 )
 
 @Immutable
@@ -96,9 +99,14 @@ data class AnilistDetailUiState(
     val watchlistNormalizedTitles: Set<String> = emptySet(),
     val isWatchlistLoading: Boolean = false,
     val isLiked: Boolean = false,
+    val skipFillers: Boolean = false,
+    val fillerSkipNotice: String? = null,
     val autoStreamingEpisode: Int? = null,
     val streamSheetState: StreamSheetState? = null,
 ) {
+    val hasFillerEpisodes: Boolean
+        get() = episodes.any { it.isFiller }
+
     val selectedSeason: AnilistSeasonEntry?
         get() = seasons.getOrNull(selectedSeasonIndex)
 
@@ -168,6 +176,7 @@ class AnilistDetailViewModel(
     private var musicEnrichJob: Job? = null
     private var streamJob: Job? = null
     private var episodeResolveJob: Job? = null
+    private var fillerJob: Job? = null
     private val requestedEpisodeChunks = ConcurrentHashMap.newKeySet<String>()
 
     private val _events = Channel<HomeEvent>(Channel.UNLIMITED)
@@ -249,6 +258,8 @@ class AnilistDetailViewModel(
             watchlistNormalizedTitles = watchlistKeys,
             isWatchlistLoading = controls.isWatchlistLoading,
             isLiked = liked,
+            skipFillers = loadBundle.skipFillers,
+            fillerSkipNotice = loadBundle.fillerSkipNotice,
             autoStreamingEpisode = controls.autoStreamingEpisode,
             streamSheetState = controls.streamSheetState,
         )
@@ -663,6 +674,10 @@ class AnilistDetailViewModel(
                             current.copy(isLoadingSeasonEpisodes = false)
                         }
                     }
+                    fetchFillerFlagsForSeason(
+                        seasonIndex = selectedIdx,
+                        idMal = chosenSeason?.anime?.idMal ?: detail.anime.idMal,
+                    )
                 }
                 .onFailure { error ->
                     logcat(LogPriority.ERROR, error) { "Failed to load AniList detail for $anilistId" }
@@ -859,6 +874,45 @@ class AnilistDetailViewModel(
         }
     }
 
+    fun toggleSkipFillers() {
+        detailLoadState.update { current ->
+            val next = !current.skipFillers
+            FillerSkipState.skipFillersEnabled = next
+            current.copy(skipFillers = next)
+        }
+    }
+
+    fun consumeFillerSkipNotice() {
+        detailLoadState.update { it.copy(fillerSkipNotice = null) }
+    }
+
+    private fun fetchFillerFlagsForSeason(seasonIndex: Int, idMal: Int?) {
+        fillerJob?.cancel()
+        FillerSkipState.fillerEpisodeNumbers = emptySet()
+        if (idMal == null || idMal <= 0) return
+        fillerJob = viewModelScope.launch(Dispatchers.IO) {
+            anilistRepository.getEpisodeFillerFlags(idMal) { chunk ->
+                val fillerNums = chunk.filterValues { it.first }.keys
+                detailLoadState.update { current ->
+                    if (current.selectedSeasonIndex != seasonIndex) return@update current
+                    val updatedEpisodes = current.episodes.map { ep ->
+                        val pair = chunk[ep.number] ?: return@map ep
+                        ep.copy(
+                            isFiller = pair.first,
+                            isRecap = pair.second,
+                        )
+                    }
+                    FillerSkipState.fillerEpisodeNumbers = updatedEpisodes
+                        .asSequence()
+                        .filter { it.isFiller }
+                        .map { it.number }
+                        .toSet() + fillerNums
+                    current.copy(episodes = updatedEpisodes)
+                }
+            }
+        }
+    }
+
     fun selectSeason(index: Int) {
         val currentSeasons = detailLoadState.value.seasons
         val season = currentSeasons.getOrNull(index) ?: return
@@ -940,6 +994,10 @@ class AnilistDetailViewModel(
                     current
                 }
             }
+            fetchFillerFlagsForSeason(
+                seasonIndex = index,
+                idMal = season.anime.idMal,
+            )
         }
     }
 
@@ -965,16 +1023,40 @@ class AnilistDetailViewModel(
     }
 
     fun onContinueOrWatchClicked() {
-        val ep = if (state.value.hasWatchProgress) {
+        val rawEp = if (state.value.hasWatchProgress) {
             state.value.continueEpisodeNumber
         } else {
             state.value.selectedEpisodeNumber
         }
-        streamEpisodeAutomatically(ep)
+        streamEpisodeAutomatically(rawEp)
+    }
+
+    private fun resolveNonFillerEpisode(requestedEpisode: Int): Int {
+        val current = state.value
+        FillerSkipState.skipFillersEnabled = current.skipFillers
+        FillerSkipState.fillerEpisodeNumbers = current.episodes
+            .asSequence()
+            .filter { it.isFiller }
+            .map { it.number }
+            .toSet()
+        if (!current.skipFillers) return requestedEpisode
+        val episodes = current.episodes
+        val requested = episodes.firstOrNull { it.number == requestedEpisode }
+        if (requested == null || !requested.isFiller) return requestedEpisode
+        val target = episodes.firstOrNull { !it.isUnreleased && !it.isFiller && it.number > requestedEpisode }?.number
+            ?: episodes.firstOrNull { !it.isUnreleased && !it.isFiller }?.number
+            ?: requestedEpisode
+        if (target != requestedEpisode) {
+            detailLoadState.update {
+                it.copy(fillerSkipNotice = "Skipping filler (Ep $requestedEpisode) → Ep $target")
+            }
+        }
+        return target
     }
 
     fun streamEpisodeAutomatically(episodeNumber: Int) {
         if (autoStreamingEpisode.value != null) return
+        val episodeNumber = resolveNonFillerEpisode(episodeNumber)
 
         val seasons = state.value.seasons
         val selectedIdx = state.value.selectedSeasonIndex
@@ -1113,6 +1195,18 @@ class AnilistDetailViewModel(
         likedAnimeStore.toggleLike(anime)
     }
 
+    private val seenStreamingSignatures = mutableMapOf<Pair<String, String>, Int>()
+
+    private fun normalizeEpisodeTitleForCompare(raw: String?): String {
+        return raw
+            ?.trim()
+            ?.replace(Regex("^Episode\\s*\\d+\\s*[-:.]\\s*", RegexOption.IGNORE_CASE), "")
+            ?.lowercase()
+            ?.replace(Regex("[^a-z0-9]+"), " ")
+            ?.trim()
+            .orEmpty()
+    }
+
     private fun buildEpisodeList(
         detail: AnilistMediaDetail,
         kitsuMeta: List<KitsuEpisodeMeta>,
@@ -1122,10 +1216,42 @@ class AnilistDetailViewModel(
     ): List<DetailEpisodeUi> {
         val anime = detail.anime
 
-        // AniList often attaches Season 1's Crunchyroll streamingEpisodes (e.g. 26 eps) onto later seasons (7/8/11 eps).
-        // Only use AniList streamingEpisodes if this is Season 1 or the count matches this season's episode count.
-        val trustAniListStreaming = seasonNumber == 1 ||
-            (detail.streamingEpisodes.isNotEmpty() && detail.streamingEpisodes.size <= targetCount)
+        val streamEp1 = detail.streamingEpisodes.firstOrNull { it.number == 1 }
+            ?: detail.streamingEpisodes.firstOrNull()
+        val streamSig = streamEp1?.let {
+            normalizeEpisodeTitleForCompare(it.title) to it.thumbnail.orEmpty().trim()
+        }
+        val isKnownDuplicateStream = if (streamSig != null && (streamSig.first.isNotEmpty() || streamSig.second.isNotEmpty())) {
+            val ownerSeason = seenStreamingSignatures[streamSig]
+            if (seasonNumber == 1) {
+                seenStreamingSignatures[streamSig] = 1
+                false
+            } else {
+                ownerSeason != null && ownerSeason != seasonNumber
+            }
+        } else {
+            false
+        }
+
+        val metaEp1 = kitsuMeta.firstOrNull { it.number == 1 }
+        val metaEp1Norm = metaEp1?.title
+            ?.takeUnless { isPlaceholderEpisodeTitle(it, 1) }
+            ?.let(::normalizeEpisodeTitleForCompare)
+            .orEmpty()
+        val streamEp1Norm = streamSig?.first.orEmpty()
+        val conflictsWithSeasonMeta = seasonNumber > 1 &&
+            metaEp1Norm.isNotEmpty() &&
+            streamEp1Norm.isNotEmpty() &&
+            metaEp1Norm != streamEp1Norm
+
+        // AniList often attaches Season 1's Crunchyroll streamingEpisodes onto later seasons
+        // (including same-length sequels like Tokyo Ghoul S1/√A/:re all having 12 episodes).
+        val trustAniListStreaming = seasonNumber == 1 || (
+            detail.streamingEpisodes.isNotEmpty() &&
+                detail.streamingEpisodes.size <= targetCount &&
+                !isKnownDuplicateStream &&
+                !conflictsWithSeasonMeta
+            )
 
         val streamByNumber = if (trustAniListStreaming) {
             detail.streamingEpisodes.associateBy { it.number }
@@ -1276,6 +1402,8 @@ class AnilistDetailViewModel(
         val themeSongs: List<AnimeThemeSong> = emptyList(),
         val selectedMusicSeasonNumber: Int? = null,
         val isLoadingMusic: Boolean = false,
+        val skipFillers: Boolean = false,
+        val fillerSkipNotice: String? = null,
         val error: String? = null,
     )
 

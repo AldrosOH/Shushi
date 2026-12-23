@@ -205,10 +205,12 @@ class DiscordRPCService : Service() {
 
     companion object {
 
+        @Volatile
         private var rpc: DiscordRPC? = null
         private val handler = Handler(Looper.getMainLooper())
         private val job = SupervisorJob()
         internal val discordScope = CoroutineScope(Dispatchers.IO + job)
+        @Volatile
         private var playerActivityJob: Job? = null
 
         private const val ACTION_RESTART = "${BuildConfig.APPLICATION_ID}.DISCORD_RPC_RESTART"
@@ -224,7 +226,11 @@ class DiscordRPCService : Service() {
                     connectionPreferences.enableDiscordRPC.set(false)
                 } else if (rpc == null) {
                     since = System.currentTimeMillis()
-                    context.startForegroundService(Intent(context, DiscordRPCService::class.java))
+                    try {
+                        context.startForegroundService(Intent(context, DiscordRPCService::class.java))
+                    } catch (e: Exception) {
+                        logcat(LogPriority.WARN, e) { "Unable to start DiscordRPCService from current state" }
+                    }
                 }
             } else {
                 stop(context, delay = 0L)
@@ -257,17 +263,19 @@ class DiscordRPCService : Service() {
             val currentRpc = rpc
             rpc = null
             if (currentRpc != null) {
-                try {
-                    if (currentRpc.isConnected()) {
-                        kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                discordScope.launch(Dispatchers.IO) {
+                    try {
+                        if (currentRpc.isConnected()) {
                             withTimeoutOrNull(400L) {
                                 currentRpc.clearRPC()
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        currentRpc.closeRPC()
                     }
-                } catch (_: Exception) {
-                } finally {
-                    currentRpc.closeRPC()
                 }
             }
         }
@@ -320,14 +328,12 @@ class DiscordRPCService : Service() {
             val connectionPreferences = appCtx.appGraph.connectionPreferences
             val connectionManager = appCtx.appGraph.connectionManager
             connectionPreferences.enableDiscordRPC.set(false)
-            connectionPreferences.connectionToken(connectionManager.discord).delete()
-            connectionManager.discord.logout()
             playerActivityJob?.cancel()
             playerActivityJob = null
             rpc?.closeRPC()
             rpc = null
             handler.post {
-                appCtx.toast("Discord session expired — please sign in again in Settings > Connections")
+                appCtx.toast("Discord RPC stopped — session may need re-authentication in Settings > Connections")
                 stop(appCtx, delay = 0L)
             }
         }
@@ -468,7 +474,8 @@ class DiscordRPCService : Service() {
                 )
             }
 
-            rpc!!.updateRPC(
+            val currentRpc = rpc ?: return
+            currentRpc.updateRPC(
                 activity = DiscordActivity(
                     name = texts.name,
                     details = texts.details,

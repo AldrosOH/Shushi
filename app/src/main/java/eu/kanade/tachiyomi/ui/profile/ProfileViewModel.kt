@@ -14,6 +14,9 @@ import eu.kanade.tachiyomi.data.track.anilist.canonicalContinueTitleKey
 import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
 import eu.kanade.tachiyomi.ui.home.HomeEvent
 import eu.kanade.tachiyomi.ui.home.deduplicateHistoryByNormalizedTitle
+import eu.kanade.tachiyomi.util.lang.bestFuzzyScore
+import eu.kanade.tachiyomi.util.lang.DEFAULT_FUZZY_THRESHOLD
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -29,6 +32,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
@@ -223,10 +227,13 @@ class ProfileViewModel(
         val filteredHistory = if (trimmedQuery.isBlank()) {
             enrichedHistory
         } else {
-            enrichedHistory.filter {
-                it.title.contains(trimmedQuery, ignoreCase = true) ||
-                    it.episodeTitle?.contains(trimmedQuery, ignoreCase = true) == true
-            }
+            enrichedHistory
+                .mapNotNull { entry ->
+                    val score = bestFuzzyScore(trimmedQuery, entry.title, entry.episodeTitle)
+                    if (score >= DEFAULT_FUZZY_THRESHOLD) entry to score else null
+                }
+                .sortedByDescending { it.second }
+                .map { it.first }
         }
 
         val groupedHistory = filteredHistory
@@ -235,11 +242,7 @@ class ProfileViewModel(
             .sortedByDescending { it.key.first }
             .map { (key, items) -> ProfileHistoryGroup(dayHeader = key.second, items = items) }
 
-        val wtSummary = computeWatchTimeSummary(
-            entries = wtInputs,
-            windowDays = period.days,
-            nowMs = System.currentTimeMillis(),
-        )
+        val wtSummary = rememberWatchTimeSummary(wtInputs, period)
 
         ProfileUiState(
             selectedSection = section,
@@ -314,12 +317,34 @@ class ProfileViewModel(
         }
     }
 
+    private var lastWtInputs: List<WatchTimeAnimeInput>? = null
+    private var lastWtPeriod: WatchTimePeriod? = null
+    private var lastWtSummary: WatchTimeSummary = WatchTimeSummary()
+
+    private fun rememberWatchTimeSummary(
+        wtInputs: List<WatchTimeAnimeInput>,
+        period: WatchTimePeriod,
+    ): WatchTimeSummary {
+        if (wtInputs === lastWtInputs && period == lastWtPeriod) {
+            return lastWtSummary
+        }
+        return computeWatchTimeSummary(
+            entries = wtInputs,
+            windowDays = period.days,
+            nowMs = System.currentTimeMillis(),
+        ).also {
+            lastWtInputs = wtInputs
+            lastWtPeriod = period
+            lastWtSummary = it
+        }
+    }
+
     private fun observeHistoryMetadataAndWatchTime() {
         viewModelScope.launch {
             combine(rawHistoryFlow, watchlistFlow) { historyEntries, watchlist ->
                 historyEntries to watchlist
             }.collectLatest { (historyEntries, watchlist) ->
-                viewModelScope.launch(Dispatchers.IO) {
+                val inputs = withContext(Dispatchers.IO) {
                     val animeInfoMap = linkedMapOf<Long, Pair<String, String?>>()
                     historyEntries.forEach { entry ->
                         entry.relatedAnimeIds.forEach { id ->
@@ -330,7 +355,7 @@ class ProfileViewModel(
                         animeInfoMap.putIfAbsent(lib.anime.id, lib.anime.title to lib.anime.thumbnailUrl)
                     }
 
-                    val inputs = animeInfoMap.mapNotNull { (animeId, meta) ->
+                    animeInfoMap.mapNotNull { (animeId, meta) ->
                         val episodes = getEpisodesByAnimeId.await(animeId)
                         val historyRows = getHistory.await(animeId).associateBy { it.episodeId }
                         val mapped = episodes.map { ep ->
@@ -350,8 +375,8 @@ class ProfileViewModel(
                             episodes = mapped,
                         )
                     }
-                    watchTimeInputs.value = inputs
                 }
+                watchTimeInputs.value = inputs
 
                 if (historyEntries.isEmpty()) return@collectLatest
                 historyMetaJob?.cancel()
@@ -369,18 +394,26 @@ class ProfileViewModel(
                                     it.romajiTitle?.let { rom -> normalizeAnimeTitle(rom) == entry.normalizedTitle } ==
                                     true
                             } ?: results.firstOrNull()
-                        } ?: continue
+                        }
+                        if (matched == null) {
+                            historyThumbCache[key] = null to null
+                            continue
+                        }
 
-                        val meta = runCatching {
+                        val meta = try {
                             anilistRepository.getSeasonEpisodesMetadata(matched)
                                 .firstOrNull { it.number == epInt }
-                        }.getOrNull()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
                         val resolvedTitle = meta?.title?.takeUnless { it.equals("Episode $epInt", ignoreCase = true) }
                         val resolvedThumb = meta?.thumbnail?.takeIf { it.isNotBlank() }
                             ?: matched.bannerImage?.takeIf { it.isNotBlank() }
+                        val pair = resolvedTitle to resolvedThumb
+                        historyThumbCache[key] = pair
                         if (resolvedTitle != null || resolvedThumb != null) {
-                            val pair = resolvedTitle to resolvedThumb
-                            historyThumbCache[key] = pair
                             updates[key] = pair
                         }
                     }

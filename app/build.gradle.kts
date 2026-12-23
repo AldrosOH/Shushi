@@ -29,8 +29,8 @@ android {
     defaultConfig {
         applicationId = "com.shushi.app"
 
-        versionCode = 191
-        versionName = "1.9.1"
+        versionCode = 193
+        versionName = "1.9.3"
 
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
         // AM -->
@@ -405,7 +405,6 @@ apollo {
         packageName.set("mihon.graphql.kitsu")
         val srcDir = "$schemaBasePath/kitsu"
         srcDir(file(srcDir))
-        android.defaultConfig.versionCode
 
         introspection {
             // Kitsu doesn't like requests without a UA

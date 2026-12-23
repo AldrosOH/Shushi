@@ -601,6 +601,7 @@ object AnimeThemePlaybackManager {
 
         isPlaying = false
         isBuffering = false
+        isSeeking = false
         isExpanded = false
         isFullscreenVideo = false
         currentSec = 0f
@@ -651,6 +652,7 @@ object AnimeThemePlaybackManager {
         hasStartedCurrentFile = false
         isPlaying = true
         isBuffering = true
+        isSeeking = false
         playbackErrorMessage = null
         currentSec = 0f
         durationSec = (target.durationMs ?: 0L) / 1000f
@@ -878,9 +880,13 @@ object AnimeThemePlaybackManager {
         val nextKey = songKey(nextSong)
         preloadJob?.cancel()
         preloadJob = scope.launch {
-            val url = resolvedUrls[nextKey] ?: nextSong.videoUrl ?: runCatching {
+            val url = resolvedUrls[nextKey] ?: nextSong.videoUrl ?: try {
                 urlResolver?.invoke(nextSong)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (capturedGen != loadGeneration || url.isNullOrBlank()) return@launch
             resolvedUrls[nextKey] = url
             preloadedNextUrl = url
@@ -910,7 +916,7 @@ object AnimeThemePlaybackManager {
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .build(),
                 )
-                .setOnAudioFocusChangeListener(audioFocusListener)
+                .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
                 .build()
                 .also { audioFocusRequest = it }
             runCatching { am.requestAudioFocus(req) }

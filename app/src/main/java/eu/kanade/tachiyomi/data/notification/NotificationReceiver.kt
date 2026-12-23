@@ -210,6 +210,7 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param context context of application
      */
     private fun stopDiscordRPC(context: Context) {
+        context.appGraph.connectionPreferences.enableDiscordRPC.set(false)
         val serviceIntent = Intent(context, DiscordRPCService::class.java)
         context.stopService(serviceIntent)
         context.cancelNotification(Notifications.ID_DISCORD_RPC)

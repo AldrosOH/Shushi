@@ -62,7 +62,14 @@ class AnilistSourceStreamHelper(
     private val libraryPreferences: LibraryPreferences,
 ) {
     private val searchDispatcher = Dispatchers.IO.limitedParallelism(6)
-    private val autoMatchCache = ConcurrentHashMap<String, List<SourceStreamMatch>>()
+    private val autoMatchCache: MutableMap<String, List<SourceStreamMatch>> =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, List<SourceStreamMatch>>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<SourceStreamMatch>>?): Boolean {
+                    return size > MAX_AUTO_MATCH_CACHE_ENTRIES
+                }
+            },
+        )
 
     suspend fun getInstallableSources(): List<AnimeSource> {
         val enabledLanguages = sourcePreferences.enabledLanguages.get()
@@ -1112,3 +1119,5 @@ internal fun scoreSeasonAwareCandidate(
     val score = scoreAnimeTitleSimilarity(candidateTitle, seasonTargets)
     return AnilistSourceStreamHelper.SeasonMatchScore(score = score, isBaseOnlyMatch = false)
 }
+
+private const val MAX_AUTO_MATCH_CACHE_ENTRIES = 64

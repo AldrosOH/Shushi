@@ -1234,17 +1234,17 @@ private fun KurosawExtensionEpisodeRow(
 
     LaunchedEffect(item.id, item.downloadState, showFileSize) {
         if (showFileSize && item.downloadState == Download.State.DOWNLOADED && resolvedFileSize == null) {
-            withContext(Dispatchers.IO) {
-                val size = downloadProvider.getEpisodeFileSize(
+            val size = withContext(Dispatchers.IO) {
+                downloadProvider.getEpisodeFileSize(
                     ep.name,
                     ep.url,
                     ep.scanlator,
                     anime.ogTitle,
                     source,
                 )
-                resolvedFileSize = size
-                item.fileSize = size
             }
+            resolvedFileSize = size
+            item.fileSize = size
         }
     }
 

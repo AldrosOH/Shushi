@@ -45,6 +45,8 @@ class AnilistAnimeDetailScreen(
             onSelectTab = viewModel::selectTab,
             onSelectSeason = viewModel::selectSeason,
             onSelectArc = viewModel::selectArc,
+            onToggleSkipFillers = viewModel::toggleSkipFillers,
+            onConsumeFillerSkipNotice = viewModel::consumeFillerSkipNotice,
             onSelectMusicSeason = viewModel::selectMusicSeason,
             onEpisodeVisible = viewModel::onEpisodeVisible,
             onResolveMusicVideoUrl = viewModel::resolveSongVideoUrl,

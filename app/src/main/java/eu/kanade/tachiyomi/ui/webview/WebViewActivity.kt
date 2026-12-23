@@ -64,13 +64,16 @@ class WebViewActivity : BaseActivity() {
             return
         }
 
-        val url = intent.extras?.getString(URL_KEY) ?: return
+        val url = intent.extras?.getString(URL_KEY) ?: run {
+            finish()
+            return
+        }
         assistUrl = url
 
         setComposeContent {
             // Null until the source it belongs to has been resolved
             val headers by produceState<Map<String, String>?>(initialValue = null) {
-                val source = sourceManager.get(intent.extras!!.getLong(SOURCE_KEY)) as? AnimeHttpSource
+                val source = sourceManager.get(intent.getLongExtra(SOURCE_KEY, -1L)) as? AnimeHttpSource
                 value = withContext(Dispatchers.IO) {
                     try {
                         source?.headers?.toWebViewHeaders().orEmpty()

@@ -124,14 +124,19 @@ fun AppUpdateDialog(
                             }
                         }
                     }
+                    require(release.downloadLink.startsWith("https://", ignoreCase = true)) {
+                        "Refusing to download update over insecure URL"
+                    }
                     val response = context.appGraph.networkHelper.client
                         .newCachelessCallWithProgress(GET(release.downloadLink), listener)
                         .awaitSuccess()
-                    val contentLength = response.body.contentLength()
-                    if (contentLength > 0L) {
-                        totalBytes = contentLength
+                    response.use { res ->
+                        val contentLength = res.body.contentLength()
+                        if (contentLength > 0L) {
+                            totalBytes = contentLength
+                        }
+                        res.body.source().saveTo(apkFile)
                     }
-                    response.body.source().saveTo(apkFile)
                     if (apkFile.exists() && downloadedBytes <= 0L) {
                         downloadedBytes = apkFile.length()
                     }
@@ -165,7 +170,12 @@ fun AppUpdateDialog(
                 ).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                context.startActivity(settingsIntent)
+                runCatching {
+                    context.startActivity(settingsIntent)
+                }.onFailure {
+                    errorMessage = it.message ?: "Unable to open install permissions"
+                    stage = UpdateDialogStage.Failed
+                }
             }
             return
         }
@@ -173,7 +183,12 @@ fun AppUpdateDialog(
             setDataAndType(apkFile.getUriCompat(context), ExtensionInstaller.APK_MIME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
         }
-        context.startActivity(installIntent)
+        runCatching {
+            context.startActivity(installIntent)
+        }.onFailure {
+            errorMessage = it.message ?: "Unable to launch package installer"
+            stage = UpdateDialogStage.Failed
+        }
     }
 
     AlertDialog(

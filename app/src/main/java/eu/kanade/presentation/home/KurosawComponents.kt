@@ -304,7 +304,7 @@ internal fun SeamlessHeroArtwork(
             modifier = Modifier.fillMaxSize(),
         )
 
-        if (blurRadius > 0.dp) {
+        if (blurRadius > 0.dp && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             AsyncImage(
                 model = model,
                 contentDescription = null,
@@ -314,22 +314,25 @@ internal fun SeamlessHeroArtwork(
                     .fillMaxSize()
                     .blur(radius = blurRadius, edgeTreatment = BlurredEdgeTreatment.Rectangle)
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
+                    .drawWithCache {
                         val midBlurStop = (blurStartFraction + (1f - blurStartFraction) * 0.44f).coerceIn(0f, 1f)
                         val fullBlurStop = (blurStartFraction + (1f - blurStartFraction) * 0.78f).coerceIn(0f, 1f)
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.0f to Color.Transparent,
-                                    blurStartFraction to Color.Transparent,
-                                    midBlurStop to Color.Black.copy(alpha = 0.64f),
-                                    fullBlurStop to Color.Black,
-                                    1.0f to Color.Black,
-                                ),
+                        val maskBrush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                blurStartFraction to Color.Transparent,
+                                midBlurStop to Color.Black.copy(alpha = 0.64f),
+                                fullBlurStop to Color.Black,
+                                1.0f to Color.Black,
                             ),
-                            blendMode = BlendMode.DstIn,
                         )
+                        onDrawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = maskBrush,
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
                     },
             )
         }

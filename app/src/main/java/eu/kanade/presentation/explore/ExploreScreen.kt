@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -46,10 +47,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -570,7 +574,24 @@ private fun ExploreCatalogGrid(
         }
 
         else -> {
+            val gridState = rememberLazyGridState()
+            LaunchedEffect(gridState, state.items.size, state.hasNextPage, state.isLoadingMore) {
+                if (!state.hasNextPage || state.isLoadingMore) return@LaunchedEffect
+                snapshotFlow {
+                    val info = gridState.layoutInfo
+                    val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                    lastVisible to info.totalItemsCount
+                }
+                    .distinctUntilChanged()
+                    .collect { (lastVisible, totalItems) ->
+                        if (totalItems > 0 && lastVisible >= totalItems - (gridColumns * 2)) {
+                            onShowMore()
+                        }
+                    }
+            }
+
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(gridColumns),
                 contentPadding = PaddingValues(
                     start = 16.dp,
@@ -597,41 +618,23 @@ private fun ExploreCatalogGrid(
                     )
                 }
 
-                if (state.hasNextPage) {
+                if (state.isLoadingMore) {
                     item(
-                        key = "explore_show_more",
+                        key = "explore_loading_more",
                         span = { GridItemSpan(maxLineSpan) },
-                        contentType = "show_more_btn",
+                        contentType = "loading_more",
                     ) {
-                        Button(
-                            onClick = onShowMore,
-                            enabled = !state.isLoadingMore,
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = HomeBackground,
-                                disabledContainerColor = Color.White.copy(alpha = 0.7f),
-                                disabledContentColor = HomeBackground,
-                            ),
-                            contentPadding = PaddingValues(vertical = 12.dp),
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp)
-                                .height(46.dp),
+                                .padding(vertical = 16.dp),
                         ) {
-                            if (state.isLoadingMore) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = HomeBackground,
-                                )
-                            } else {
-                                Text(
-                                    text = stringResource(AMMR.strings.home_show_more),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
                         }
                     }
                 }

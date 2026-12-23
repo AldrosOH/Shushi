@@ -222,6 +222,8 @@ internal suspend fun sampleAmbientColors(
             withContext(Dispatchers.Default) {
                 extractAmbientColorsFromPixels(pixels)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             DefaultAmbientPrimary to DefaultAmbientSecondary
         }
@@ -1351,38 +1353,46 @@ private fun AudioVisualizerBars(
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "miniBars")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 0.96f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 420, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar1",
-    )
-    val bar2 by transition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = 0.30f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 360, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar2",
-    )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.44f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 500, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "bar3",
-    )
-
-    val h1 = if (isPlaying) bar1 else 0.35f
-    val h2 = if (isPlaying) bar2 else 0.65f
-    val h3 = if (isPlaying) bar3 else 0.45f
+    val h1: Float
+    val h2: Float
+    val h3: Float
+    if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "miniBars")
+        val bar1 by transition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 0.96f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 420, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar1",
+        )
+        val bar2 by transition.animateFloat(
+            initialValue = 0.92f,
+            targetValue = 0.30f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 360, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar2",
+        )
+        val bar3 by transition.animateFloat(
+            initialValue = 0.44f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 500, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bar3",
+        )
+        h1 = bar1
+        h2 = bar2
+        h3 = bar3
+    } else {
+        h1 = 0.35f
+        h2 = 0.65f
+        h3 = 0.45f
+    }
 
     Canvas(modifier = modifier) {
         val barWidth = size.width * 0.20f

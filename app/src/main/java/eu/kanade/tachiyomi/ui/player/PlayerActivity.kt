@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -210,14 +211,6 @@ class PlayerActivity : BaseActivity() {
         setupMediaSession()
         viewModel.setupPlayerOrientation()
         updateDiscordRPC(exitingPlayer = false)
-
-        Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
-            runOnUiThread {
-                toast(throwable.message)
-            }
-            logcat(LogPriority.ERROR, throwable)
-            finish()
-        }
 
         viewModel.eventFlow
             .onEach { event ->
@@ -548,7 +541,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (viewModel.onKey(event!!)) return true
+        if (event != null && viewModel.onKey(event)) return true
         return super.onKeyUp(keyCode, event)
     }
 
@@ -648,7 +641,7 @@ class PlayerActivity : BaseActivity() {
         }
 
         val filter = IntentFilter().apply { addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY) }
-        registerReceiver(noisyReceiver, filter)
+        ContextCompat.registerReceiver(this, noisyReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         noisyReceiver.initialized = true
     }
 
