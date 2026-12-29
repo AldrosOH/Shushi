@@ -53,6 +53,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -88,6 +89,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -343,7 +345,9 @@ fun AnilistAnimeDetailPage(
                         if (sortNewestFirst) filtered.reversed() else filtered
                     }
 
+                    val detailListState = rememberLazyListState()
                     LazyColumn(
+                        state = detailListState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 36.dp),
                     ) {
@@ -355,6 +359,13 @@ fun AnilistAnimeDetailPage(
                                 onToggleTrailerPlay = { isPlayingTrailer = !isPlayingTrailer },
                                 isWide = isWide,
                                 state = state,
+                                scrollOffsetProvider = {
+                                    if (detailListState.firstVisibleItemIndex == 0) {
+                                        detailListState.firstVisibleItemScrollOffset.toFloat()
+                                    } else {
+                                        10_000f
+                                    }
+                                },
                                 onBack = onBack,
                                 onWatch = onClickContinueOrWatch,
                                 onToggleWatchlist = onToggleWatchlist,
@@ -729,6 +740,7 @@ private fun KurosawDetailHeader(
     onToggleTrailerPlay: () -> Unit,
     isWide: Boolean,
     state: AnilistDetailUiState,
+    scrollOffsetProvider: () -> Float,
     onBack: () -> Unit,
     onWatch: () -> Unit,
     onToggleWatchlist: () -> Unit,
@@ -784,6 +796,7 @@ private fun KurosawDetailHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(heroHeight)
+                .clip(RectangleShape)
                 .background(HomeBackground),
         ) {
             if (isPlayingTrailer && hasYoutubeTrailer) {
@@ -801,7 +814,12 @@ private fun KurosawDetailHeader(
                     topVignetteAlpha = 0.24f,
                     fadeStartFraction = 0.50f,
                     blurStartFraction = 0.58f,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val offset = scrollOffsetProvider().coerceAtLeast(0f)
+                            translationY = offset * 0.45f
+                        },
                 )
 
                 if (hasYoutubeTrailer) {

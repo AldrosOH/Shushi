@@ -78,7 +78,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
@@ -364,6 +366,13 @@ private fun KurosawHomeFeedContent(
                         heroBackdrops = state.heroBackdrops,
                         isWide = isWide,
                         isAutoScrollActive = isHeroVisible,
+                        scrollOffsetProvider = {
+                            if (listState.firstVisibleItemIndex == 0) {
+                                listState.firstVisibleItemScrollOffset.toFloat()
+                            } else {
+                                10_000f
+                            }
+                        },
                         onOpenDetail = onOpenDetail,
                     )
                 }
@@ -618,6 +627,7 @@ private fun AppleTvHeroCarousel(
     heroBackdrops: Map<Int, String>,
     isWide: Boolean,
     isAutoScrollActive: Boolean,
+    scrollOffsetProvider: () -> Float,
     onOpenDetail: (HomeAnilistAnime) -> Unit,
 ) {
     val heroHeight = if (isWide) 560.dp else 570.dp
@@ -637,6 +647,7 @@ private fun AppleTvHeroCarousel(
         modifier = Modifier
             .fillMaxWidth()
             .height(heroHeight)
+            .clip(RectangleShape)
             .background(HomeBackground),
     ) {
         HorizontalPager(
@@ -654,6 +665,10 @@ private fun AppleTvHeroCarousel(
                 isPosterResolved = anime.id in heroPosterResolvedIds,
                 heroBackdropUrl = heroBackdrops[anime.id],
                 isWide = isWide,
+                scrollOffsetProvider = scrollOffsetProvider,
+                pageOffsetProvider = {
+                    (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                },
                 onClick = onSlideClick,
             )
         }
@@ -732,6 +747,8 @@ private fun AppleTvHeroSlide(
     isPosterResolved: Boolean,
     heroBackdropUrl: String?,
     isWide: Boolean,
+    scrollOffsetProvider: () -> Float,
+    pageOffsetProvider: () -> Float,
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -765,6 +782,7 @@ private fun AppleTvHeroSlide(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .clip(RectangleShape)
             .clickableWithDetailOrigin(onClick = onClick),
     ) {
         val underlayUrl = committedUnderlayUrl
@@ -780,7 +798,14 @@ private fun AppleTvHeroSlide(
                 blurRadius = 0.dp,
                 topVignetteAlpha = 0.20f,
                 fadeStartFraction = 0.34f,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val offset = scrollOffsetProvider().coerceAtLeast(0f)
+                        val pageOffset = pageOffsetProvider()
+                        translationY = offset * 0.45f
+                        translationX = pageOffset * size.width * 0.25f
+                    },
             )
         }
         if (heroRequest != null) {
@@ -802,7 +827,14 @@ private fun AppleTvHeroSlide(
                         primaryHeroFailed = true
                     }
                 },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val offset = scrollOffsetProvider().coerceAtLeast(0f)
+                        val pageOffset = pageOffsetProvider()
+                        translationY = offset * 0.45f
+                        translationX = pageOffset * size.width * 0.25f
+                    },
             )
         }
 
@@ -811,6 +843,10 @@ private fun AppleTvHeroSlide(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .widthIn(max = 520.dp)
+                .graphicsLayer {
+                    val pageOffset = pageOffsetProvider()
+                    translationX = -pageOffset * size.width * 0.30f
+                }
                 .padding(start = 24.dp, end = 24.dp, bottom = 36.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -855,9 +891,9 @@ private fun AppleTvHeroSlide(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = metaLine,
-                    color = Color.White.copy(alpha = 0.80f),
+                    color = Color.White,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -885,7 +921,7 @@ private fun KurosawSectionTitle(title: String) {
     Text(
         text = title,
         color = Color.White,
-        fontSize = 18.sp,
+        fontSize = 21.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.2).sp,
         modifier = Modifier.padding(horizontal = 16.dp),
@@ -913,7 +949,7 @@ private fun <T> HomeDropdownSectionHeader(
         Text(
             text = "Top ",
             color = Color(0xFFE0E2E8),
-            fontSize = 18.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.2).sp,
         )
@@ -934,7 +970,7 @@ private fun <T> HomeDropdownSectionHeader(
                 Text(
                     text = labelOf(selected),
                     color = Color.White,
-                    fontSize = 18.sp,
+                    fontSize = 21.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.2).sp,
                     modifier = Modifier
@@ -1013,7 +1049,7 @@ private fun <T> HomeDropdownSectionHeader(
         Text(
             text = suffix,
             color = Color(0xFFE0E2E8),
-            fontSize = 18.sp,
+            fontSize = 21.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.2).sp,
         )

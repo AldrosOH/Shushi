@@ -8,6 +8,7 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.data.track.anilist.AnilistDiscoveryRepository
 import eu.kanade.tachiyomi.data.track.anilist.HomeAnilistAnime
 import eu.kanade.tachiyomi.data.track.anilist.normalizeAnimeTitle
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
@@ -60,6 +61,7 @@ class AnilistSourceStreamHelper(
     private val getCategories: GetCategories,
     private val setAnimeCategories: SetAnimeCategories,
     private val libraryPreferences: LibraryPreferences,
+    private val anilistRepository: AnilistDiscoveryRepository,
 ) {
     private val searchDispatcher = Dispatchers.IO.limitedParallelism(6)
     private val autoMatchCache: MutableMap<String, List<SourceStreamMatch>> =
@@ -425,6 +427,82 @@ class AnilistSourceStreamHelper(
         }
 
         if (allMatches.isEmpty()) {
+            // Fallback: try AniPM alternate titles (e.g. "There Is Also a Hole in the Student Organization!")
+            val existingNorms = (seasonTargets + queryList).map(::normalizeTitle).toSet()
+            val altTitles = anilistRepository.fetchAnipmAlternateTitles(
+                anilistId = target.id,
+                idMal = target.idMal,
+                queryTitle = target.englishTitle ?: target.title,
+            ).filter { normalizeTitle(it) !in existingNorms }
+
+            if (altTitles.isNotEmpty()) {
+                val expandedTargets = (seasonTargets + altTitles).distinct()
+                val altMatches = coroutineScope {
+                    sources.map { source ->
+                        async(searchDispatcher) {
+                            val isPinned = "${source.id}" in pinnedSources
+                            val results = searchSingleSourceWithQueries(
+                                source = source,
+                                queries = altTitles.take(3),
+                                earlyStopTargets = expandedTargets,
+                            )
+                            results.mapNotNull { candidate ->
+                                val scoredResult = scoreSeasonCandidate(
+                                    candidateTitle = candidate.title,
+                                    seasonTargets = expandedTargets,
+                                    rootNorms = rootNorms,
+                                    seasonNumber = seasonNumber,
+                                    targetAnimeId = target.id,
+                                    rootAnimeId = null,
+                                )
+                                if (!scoredResult.isBaseOnlyMatch && scoredResult.score < 45) return@mapNotNull null
+                                if (scoredResult.isBaseOnlyMatch && scoredResult.score <= 0) return@mapNotNull null
+                                val pinnedBonus = if (isPinned) 10 else 0
+                                SourceStreamMatch(
+                                    anime = candidate,
+                                    source = source,
+                                    matchScore = scoredResult.score + pinnedBonus,
+                                    inWatchlist = candidate.favorite,
+                                    isBaseSeriesFallback = scoredResult.isBaseOnlyMatch,
+                                )
+                            }
+                        }
+                    }.awaitAll().flatten()
+                        .distinctBy { it.anime.id }
+                        .sortedWith(
+                            compareBy<SourceStreamMatch> { it.isBaseSeriesFallback }
+                                .thenByDescending { it.matchScore }
+                                .thenBy { it.anime.title },
+                        )
+                }
+
+                if (altMatches.isNotEmpty()) {
+                    autoMatchCache[cacheKey] = altMatches
+                    for (candidate in altMatches.filter { !it.isBaseSeriesFallback }.take(3)) {
+                        val resolved = resolveSeasonAwareStream(
+                            match = candidate,
+                            seasonTarget = target,
+                            seasonNumber = seasonNumber,
+                            episodeNumber = episodeNumber,
+                            cumulativeEpisodeOffset = cumulativeEpisodeOffset,
+                            strictSeasonCheck = false,
+                        )
+                        if (resolved is StreamResolutionResult.PlayEpisode) {
+                            return AutoStreamResult.ReadyToPlay(
+                                animeId = resolved.animeId,
+                                episodeId = resolved.episodeId,
+                                hosters = resolved.hosters,
+                            )
+                        }
+                    }
+                    return AutoStreamResult.FallbackToPicker(
+                        matches = altMatches,
+                        hasInstalledSources = true,
+                        reason = "NO_PLAYABLE_EPISODE",
+                    )
+                }
+            }
+
             return AutoStreamResult.FallbackToPicker(
                 matches = emptyList(),
                 hasInstalledSources = true,
@@ -1013,12 +1091,13 @@ private val EXPLICIT_SEASON_REGEX = Regex(
     "\\b(?:season|s)\\s*(\\d+)\\b|\\b(\\d+)(?:st|nd|rd|th)\\s+season\\b",
     RegexOption.IGNORE_CASE,
 )
-private val TRAILING_SEQUEL_DIGIT_REGEX = Regex("\\s+([2-9])(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$")
+private val TRAILING_SEQUEL_DIGIT_REGEX = Regex("\\s+([02-9])(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$")
 private val TRAILING_ROMAN_SEASON_REGEX = Regex(
     "\\s+(ii|iii|iv|v|vi)(?:\\s*(?:sub|dub|subbed|dubbed|tv))?$",
     RegexOption.IGNORE_CASE,
 )
 private val EXPLICIT_PART_COUR_REGEX = Regex("\\b(?:part|cour)\\s*([2-9]\\d*)\\b", RegexOption.IGNORE_CASE)
+private val NON_TV_ENTRY_REGEX = Regex("\\b(?:movie|film|ova|ona|special|recap)\\b", RegexOption.IGNORE_CASE)
 
 private fun stripSeasonSuffixForSearch(title: String): String {
     return title
@@ -1085,19 +1164,31 @@ internal fun scoreSeasonAwareCandidate(
         return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
     }
 
-    if (effectiveSeasonNumber == 1) {
-        val trailingDigit = TRAILING_SEQUEL_DIGIT_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (trailingDigit != null && trailingDigit > 1) {
-            val targetHasSameTrailingDigit = seasonTargets.any { target ->
-                TRAILING_SEQUEL_DIGIT_REGEX.find(
-                    normalizeAnimeTitle(target),
-                )?.groupValues?.getOrNull(1)?.toIntOrNull() ==
-                    trailingDigit
-            }
-            if (!targetHasSameTrailingDigit) {
-                return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
-            }
+    // Reject movie/OVA/special entries when matching a TV series season (unless target itself says so)
+    val candNonTv = NON_TV_ENTRY_REGEX.find(normCandidate)?.value?.lowercase()
+    if (candNonTv != null) {
+        val targetHasSameTag = seasonTargets.any { target ->
+            NON_TV_ENTRY_REGEX.containsMatchIn(normalizeAnimeTitle(target))
         }
+        if (!targetHasSameTag) {
+            return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+        }
+    }
+
+    // Reject mismatched trailing sequel/prequel digit (including "0" like "Jujutsu Kaisen 0" vs Season 3)
+    val trailingDigit = TRAILING_SEQUEL_DIGIT_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    if (trailingDigit != null && trailingDigit != effectiveSeasonNumber) {
+        val targetHasSameTrailingDigit = seasonTargets.any { target ->
+            TRAILING_SEQUEL_DIGIT_REGEX.find(
+                normalizeAnimeTitle(target),
+            )?.groupValues?.getOrNull(1)?.toIntOrNull() == trailingDigit
+        }
+        if (!targetHasSameTrailingDigit) {
+            return AnilistSourceStreamHelper.SeasonMatchScore(0, false)
+        }
+    }
+
+    if (effectiveSeasonNumber == 1) {
         val candPart = EXPLICIT_PART_COUR_REGEX.find(normCandidate)?.groupValues?.getOrNull(1)?.toIntOrNull()
         if (candPart != null && candPart > 1) {
             val targetHasSamePart = seasonTargets.any { target ->

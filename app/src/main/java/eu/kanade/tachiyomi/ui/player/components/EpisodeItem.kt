@@ -1,40 +1,29 @@
 package eu.kanade.tachiyomi.ui.player.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import eu.kanade.presentation.anime.components.DotSeparatorText
-import eu.kanade.presentation.theme.TachiyomiPreviewTheme
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.roundedfilled.Bookmark
-import mihon.icons.materialsymbols.roundedfilled.Label
+import mihon.icons.materialsymbols.rounded.Check
 import tachiyomi.domain.episode.model.Episode
 import tachiyomi.presentation.core.components.material.DISABLED_ALPHA
-import tachiyomi.presentation.core.components.material.padding
-import kotlin.time.Instant
 
 @Composable
 fun EpisodeListItem(
@@ -46,132 +35,74 @@ fun EpisodeListItem(
     onFillermarkClicked: (Long?, Boolean) -> Unit,
     onEpisodeClicked: (Long?) -> Unit,
 ) {
-    var isBookmarked by remember { mutableStateOf(episode.bookmark) }
-    var isFillermarked by remember { mutableStateOf(episode.fillermark) }
-    var textHeight by remember { mutableStateOf(0) }
-
-    val defaultColor = MaterialTheme.colorScheme.onSurface
-    val bookmarkAlpha = if (isBookmarked) 1f else DISABLED_ALPHA
-    val bookmarkColor = if (isBookmarked) MaterialTheme.colorScheme.primary else defaultColor
-    val fillermarkAlpha = if (isFillermarked) 1f else DISABLED_ALPHA
-    val fillermarkColor = if (isFillermarked) MaterialTheme.colorScheme.tertiary else defaultColor
-    val episodeColor = if (isBookmarked) {
-        bookmarkColor
-    } else if (isFillermarked) {
-        fillermarkColor
-    } else {
-        defaultColor
-    }
-    val textAlpha = if (episode.seen) DISABLED_ALPHA else 1f
-    val textWeight = if (isCurrentEpisode) FontWeight.Bold else FontWeight.Normal
-    val textStyle = if (isCurrentEpisode) FontStyle.Italic else FontStyle.Normal
-
-    val clickBookmark: (Boolean) -> Unit = { bookmarked ->
-        isBookmarked = bookmarked
-        onBookmarkClicked(episode.id, bookmarked)
-    }
-
-    val clickFillermark: (Boolean) -> Unit = { fillermarked ->
-        isFillermarked = fillermarked
-        onFillermarkClicked(episode.id, fillermarked)
-    }
+    val textAlpha = if (episode.seen && !isCurrentEpisode) DISABLED_ALPHA else 1f
+    val textWeight = if (isCurrentEpisode) FontWeight.SemiBold else FontWeight.Normal
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = { onEpisodeClicked(episode.id) })
-            .padding(vertical = MaterialTheme.padding.extraSmall),
+            .padding(horizontal = 24.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = { clickBookmark(!isBookmarked) }) {
-            Icon(
-                imageVector = MaterialSymbols.RoundedFilled.Bookmark,
-                contentDescription = null,
-                tint = bookmarkColor,
-                modifier = Modifier
-                    .sizeIn(maxHeight = with(LocalDensity.current) { textHeight.toDp() - 2.dp })
-                    .alpha(bookmarkAlpha),
-            )
+        Box(
+            modifier = Modifier.width(34.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (isCurrentEpisode) {
+                Icon(
+                    imageVector = MaterialSymbols.Rounded.Check,
+                    contentDescription = null,
+                    tint = Color(0xFF3B82F6),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
 
-        IconButton(onClick = { clickFillermark(!isFillermarked) }) {
-            Icon(
-                imageVector = MaterialSymbols.RoundedFilled.Label,
-                contentDescription = null,
-                tint = fillermarkColor,
-                modifier = Modifier
-                    .sizeIn(maxHeight = with(LocalDensity.current) { textHeight.toDp() - 2.dp })
-                    .alpha(fillermarkAlpha),
-            )
-        }
-
-        Spacer(modifier = Modifier.width(2.dp))
-
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White,
+                fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                color = episodeColor,
                 modifier = Modifier.alpha(textAlpha),
-                onTextLayout = { textHeight = it.size.height },
                 fontWeight = textWeight,
-                fontStyle = textStyle,
             )
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (date != null) {
-                    Text(
-                        text = date,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = episodeColor,
-                        modifier = Modifier.alpha(textAlpha),
-                        fontWeight = textWeight,
-                        fontStyle = textStyle,
-                    )
-                    if (episode.scanlator != null) {
-                        DotSeparatorText(
+            val hasDate = !date.isNullOrBlank()
+            val hasScanlator = !episode.scanlator.isNullOrBlank()
+            if (hasDate || hasScanlator) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (hasDate) {
+                        Text(
+                            text = date,
+                            color = Color.White.copy(alpha = 0.58f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.alpha(textAlpha),
+                        )
+                        if (hasScanlator) {
+                            DotSeparatorText(
+                                modifier = Modifier.alpha(textAlpha),
+                            )
+                        }
+                    }
+                    if (hasScanlator) {
+                        Text(
+                            text = episode.scanlator!!,
+                            color = Color.White.copy(alpha = 0.58f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.alpha(textAlpha),
                         )
                     }
                 }
-                if (episode.scanlator != null) {
-                    Text(
-                        text = episode.scanlator!!,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = episodeColor,
-                        modifier = Modifier.alpha(textAlpha),
-                        fontWeight = textWeight,
-                        fontStyle = textStyle,
-                    )
-                }
             }
         }
-    }
-}
-
-@Composable
-@PreviewLightDark
-private fun EpisodeListItemPreview() {
-    TachiyomiPreviewTheme {
-        EpisodeListItem(
-            episode = Episode.create().copy(
-                name = "Open Fire",
-                episodeNumber = 2.0,
-                dateUpload = Instant.fromEpochMilliseconds(1191967200000),
-            ),
-            isCurrentEpisode = false,
-            title = "Open Fire",
-            date = "2007-10-10",
-            onBookmarkClicked = { _, _ -> },
-            onFillermarkClicked = { _, _ -> },
-            onEpisodeClicked = { },
-        )
     }
 }

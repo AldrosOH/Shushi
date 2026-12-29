@@ -72,7 +72,7 @@ class DiscordPresenceFormatterTest {
             fallbackAppName = "Shushi",
             fallbackDetails = "Watching",
         )
-        assertEquals("Shushi", withTitle.name)
+        assertEquals("Chainsaw Man", withTitle.name)
         assertEquals("Chainsaw Man", withTitle.details)
         assertEquals("RESCUE", withTitle.state)
         assertEquals("Season 1, Episode 4", withTitle.largeText)
@@ -90,7 +90,7 @@ class DiscordPresenceFormatterTest {
             fallbackAppName = "Shushi",
             fallbackDetails = "Watching",
         )
-        assertEquals("Shushi", withoutTitle.name)
+        assertEquals("Chainsaw Man", withoutTitle.name)
         assertEquals("Chainsaw Man", withoutTitle.details)
         assertEquals("Season 1, Episode 4", withoutTitle.state)
         assertNull(withoutTitle.largeText)

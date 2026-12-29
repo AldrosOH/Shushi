@@ -294,6 +294,14 @@ class PlayerActivity : BaseActivity() {
         onNewIntent(this.intent)
     }
 
+    override fun finish() {
+        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
+        if (!isTablet) {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        super.finish()
+    }
+
     override fun onDestroy() {
         if (!isChangingConfigurations) {
             updateDiscordRPC(exitingPlayer = true)

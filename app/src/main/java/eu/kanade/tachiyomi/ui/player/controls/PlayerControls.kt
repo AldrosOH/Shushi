@@ -13,21 +13,37 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import mihon.app.di.appGraph
 import androidx.constraintlayout.compose.ConstraintLayout
 import androidx.constraintlayout.compose.Dimension
 import eu.kanade.tachiyomi.ui.player.Panels
@@ -98,6 +114,7 @@ fun PlayerControls(
             val (volumeSlider, brightnessSlider) = createRefs()
             val unlockControlsButton = createRef()
             val (bottomRightControls, bottomLeftControls) = createRefs()
+            val titleOverlay = createRef()
             val centerControls = createRef()
             val thumbnail = createRef()
             val seekbar = createRef()
@@ -256,10 +273,8 @@ fun PlayerControls(
                 },
             ) {
                 MiddlePlayerControls(
-                    hasPrevious = stateData.hasPreviousEpisode,
-                    onSkipPrevious = { onPlayerEvent(PlayerEvent.NextEpisode(false)) },
-                    hasNext = stateData.hasNextEpisode,
-                    onSkipNext = { onPlayerEvent(PlayerEvent.NextEpisode(true)) },
+                    onSeekBackward = { onPlayerEvent(PlayerEvent.SeekBy(-10)) },
+                    onSeekForward = { onPlayerEvent(PlayerEvent.SeekBy(10)) },
                     isStopped = stateData.isStopped,
                     isLoading = pausedForCache == true || (coreIdle == true && !playbackData.paused),
                     isLoadingEpisode = uiData.isLoadingEpisode,
@@ -273,6 +288,78 @@ fun PlayerControls(
                     exit = fadeOut(playerControlsExitAnimationSpec()),
                 )
             }
+            val context = LocalContext.current
+            var animeLogoUrl by remember(uiData.animeTitle) { mutableStateOf<String?>(null) }
+            var logoFailed by remember(uiData.animeTitle) { mutableStateOf(false) }
+            var showTextTitle by remember(uiData.animeTitle) { mutableStateOf(false) }
+
+            LaunchedEffect(uiData.animeTitle) {
+                logoFailed = false
+                showTextTitle = false
+                animeLogoUrl = if (uiData.animeTitle.isNotBlank()) {
+                    runCatching {
+                        context.appGraph.anilistDiscoveryRepository.resolveCachedTitleLogoUrl(uiData.animeTitle)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            }
+
+            AnimatedVisibility(
+                visible = uiData.controlsShown && !uiData.isControlsLocked && !playbackData.isSeeking,
+                enter = fadeIn(playerControlsEnterAnimationSpec()),
+                exit = fadeOut(playerControlsExitAnimationSpec()),
+                modifier = Modifier.constrainAs(titleOverlay) {
+                    start.linkTo(seekbar.start, 16.dp)
+                    bottom.linkTo(seekbar.top, 4.dp)
+                },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = if (isLandscape) 260.dp else 210.dp)
+                        .clickable {
+                            if (!animeLogoUrl.isNullOrBlank() && !logoFailed) {
+                                showTextTitle = !showTextTitle
+                            } else {
+                                onPlayerEvent(PlayerEvent.ShowEpisodeDialog)
+                            }
+                        },
+                ) {
+                    if (!animeLogoUrl.isNullOrBlank() && !logoFailed && !showTextTitle) {
+                        AsyncImage(
+                            model = animeLogoUrl,
+                            contentDescription = uiData.animeTitle,
+                            contentScale = ContentScale.Fit,
+                            onError = { logoFailed = true },
+                            modifier = Modifier
+                                .widthIn(max = if (isLandscape) 220.dp else 180.dp)
+                                .heightIn(min = 26.dp, max = if (isLandscape) 50.dp else 42.dp)
+                                .padding(bottom = 2.dp),
+                        )
+                    } else if (uiData.animeTitle.isNotBlank()) {
+                        Text(
+                            text = uiData.animeTitle.uppercase(),
+                            color = Color.White,
+                            fontSize = if (isLandscape) 20.sp else 17.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            lineHeight = if (isLandscape) 23.sp else 20.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (uiData.mediaTitle.isNotBlank()) {
+                        Text(
+                            text = uiData.mediaTitle,
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
             AnimatedVisibility(
                 visible = (uiData.controlsShown || uiData.seekBarShown) && !uiData.isControlsLocked,
                 enter = if (!uiData.reduceMotion) {
@@ -365,36 +452,60 @@ fun PlayerControls(
                 },
             ) {
                 TopRightPlayerControls(
-                    autoPlayEnabled = uiData.autoPlayEnabled,
-                    onToggleAutoPlay = { onPlayerEvent(PlayerEvent.SetAutoPlay(it)) },
                     onSubtitlesClick = { onPlayerEvent(PlayerEvent.SetSheet(Sheets.SubtitleTracks)) },
                     onSubtitlesLongClick = { onPlayerEvent(PlayerEvent.SetPanel(Panels.SubtitleSettings)) },
                     onAudioClick = { onPlayerEvent(PlayerEvent.SetSheet(Sheets.AudioTracks)) },
                     onAudioLongClick = { onPlayerEvent(PlayerEvent.SetPanel(Panels.AudioDelay)) },
                     onQualityClick = { onPlayerEvent(PlayerEvent.SetSheet(Sheets.QualityTracks)) },
                     isEpisodeOnline = stateData.isEpisodeOnline,
+                    onAspectClick = { onPlayerEvent(PlayerEvent.ChangeAspect) },
                     onMoreClick = { onPlayerEvent(PlayerEvent.SetSheet(Sheets.More)) },
                     onMoreLongClick = { onPlayerEvent(PlayerEvent.SetPanel(Panels.VideoFilters)) },
                 )
             }
 
+            val skipChapterKey = uiData.skipIntroText
+            var autoSkipVisible by remember(skipChapterKey) { mutableStateOf(false) }
+            var dismissedAfterControlsHide by remember(skipChapterKey) { mutableStateOf(false) }
+            var sawControlsDuringChapter by remember(skipChapterKey) { mutableStateOf(false) }
+
+            LaunchedEffect(skipChapterKey) {
+                if (skipChapterKey != null) {
+                    autoSkipVisible = true
+                    delay(8.seconds)
+                    autoSkipVisible = false
+                } else {
+                    autoSkipVisible = false
+                }
+            }
+
+            LaunchedEffect(uiData.controlsShown, skipChapterKey) {
+                if (skipChapterKey == null) return@LaunchedEffect
+                if (uiData.controlsShown) {
+                    sawControlsDuringChapter = true
+                } else if (sawControlsDuringChapter) {
+                    dismissedAfterControlsHide = true
+                    autoSkipVisible = false
+                }
+            }
+
+            val showSkipButton = !uiData.isControlsLocked && when {
+                skipChapterKey != null -> uiData.controlsShown || (autoSkipVisible && !dismissedAfterControlsHide)
+                uiData.primaryButton != null -> uiData.controlsShown
+                else -> false
+            }
+
             AnimatedVisibility(
-                visible = uiData.controlsShown && !uiData.isControlsLocked,
-                enter = if (!uiData.reduceMotion) {
-                    slideInVertically(playerControlsEnterAnimationSpec()) { it } +
-                        fadeIn(playerControlsEnterAnimationSpec())
-                } else {
-                    fadeIn(playerControlsEnterAnimationSpec())
-                },
-                exit = if (!uiData.reduceMotion) {
-                    slideOutVertically(playerControlsExitAnimationSpec()) { it } +
-                        fadeOut(playerControlsExitAnimationSpec())
-                } else {
-                    fadeOut(playerControlsExitAnimationSpec())
-                },
+                visible = showSkipButton,
+                enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 2 },
+                exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { it / 2 },
                 modifier = Modifier.constrainAs(skipButton) {
                     end.linkTo(seekbar.end, MaterialTheme.padding.small)
-                    bottom.linkTo(seekbar.top)
+                    if (uiData.controlsShown) {
+                        bottom.linkTo(seekbar.top, 8.dp)
+                    } else {
+                        bottom.linkTo(parent.bottom, 28.dp)
+                    }
                 },
             ) {
                 SkipIntroControls(
@@ -452,13 +563,9 @@ fun PlayerControls(
                 },
             ) {
                 BottomRightPlayerControls(
-                    castEnabled = uiData.enableCast,
-                    castLoading = stateData.isLoadingCasting,
-                    castError = stateData.isErrorCasting,
-                    isPipAvailable = stateData.isPipAvailable,
-                    onPipClick = { onPlayerEvent(PlayerEvent.EnterPip) },
-                    onScrenshotClick = { onPlayerEvent(PlayerEvent.SetSheet(Sheets.Screenshot)) },
-                    onAspectClick = { onPlayerEvent(PlayerEvent.ChangeAspect) },
+                    hasNextEpisode = stateData.hasNextEpisode,
+                    onAllEpisodesClick = { onPlayerEvent(PlayerEvent.ShowEpisodeDialog) },
+                    onNextEpisodeClick = { onPlayerEvent(PlayerEvent.NextEpisode(true)) },
                 )
             }
 
@@ -500,7 +607,7 @@ fun PlayerControls(
             }
 
             ThumbnailPreview(
-                visible = playbackData.isSeeking,
+                visible = playbackData.isSeeking || playbackData.isGestureSeeking,
                 image = playbackData.thumbnailImage,
                 positionS = playbackData.seekPosition.toLong(),
                 durationS = playbackData.duration.toLong(),

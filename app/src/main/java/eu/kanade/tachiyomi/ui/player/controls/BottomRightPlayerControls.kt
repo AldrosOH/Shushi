@@ -1,73 +1,81 @@
-/*
- * Copyright 2024 Abdallah Mehiz
- * https://github.com/abdallahmehiz/mpvKt
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package eu.kanade.tachiyomi.ui.player.controls
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import eu.kanade.tachiyomi.ui.player.controls.components.ControlsButton
-import eu.kanade.tachiyomi.util.system.castIncluded
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.rounded.AspectRatio
-import mihon.icons.materialsymbols.rounded.PhotoCamera
-import mihon.icons.materialsymbols.rounded.PictureInPictureAlt
-import tachiyomi.cast.CastButton
-import tachiyomi.presentation.core.components.material.padding
+import mihon.icons.materialsymbols.rounded.VideoLibrary
+import mihon.icons.materialsymbols.roundedfilled.SkipNext
 
 @Composable
 fun BottomRightPlayerControls(
-    castEnabled: Boolean,
-    castLoading: Boolean,
-    castError: Boolean,
-    isPipAvailable: Boolean,
-    onAspectClick: () -> Unit,
-    onPipClick: () -> Unit,
-    onScrenshotClick: () -> Unit,
+    hasNextEpisode: Boolean,
+    onAllEpisodesClick: () -> Unit,
+    onNextEpisodeClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(modifier) {
-        if (castIncluded && castEnabled) {
-            CastButton(
-                loading = castLoading,
-                error = castError,
-                verticalSpacing = MaterialTheme.padding.small,
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onAllEpisodesClick)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.Rounded.VideoLibrary,
+                contentDescription = "All Episodes",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = "All Episodes",
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
             )
         }
 
-        ControlsButton(
-            MaterialSymbols.Rounded.PhotoCamera,
-            onClick = onScrenshotClick,
-            verticalSpacing = MaterialTheme.padding.small,
-        )
-
-        if (isPipAvailable) {
-            ControlsButton(
-                MaterialSymbols.Rounded.PictureInPictureAlt,
-                onClick = onPipClick,
-                verticalSpacing = MaterialTheme.padding.small,
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .alpha(if (hasNextEpisode) 1f else 0.4f)
+                .clickable(enabled = hasNextEpisode, onClick = onNextEpisodeClick)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = MaterialSymbols.RoundedFilled.SkipNext,
+                contentDescription = "Next Episode",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp),
+            )
+            Text(
+                text = "Next Episode",
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
             )
         }
-
-        ControlsButton(
-            MaterialSymbols.Rounded.AspectRatio,
-            onClick = onAspectClick,
-            verticalSpacing = MaterialTheme.padding.small,
-        )
     }
 }

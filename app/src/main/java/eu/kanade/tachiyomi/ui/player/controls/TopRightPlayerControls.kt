@@ -1,46 +1,58 @@
-/*
- * Copyright 2024 Abdallah Mehiz
- * https://github.com/abdallahmehiz/mpvKt
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package eu.kanade.tachiyomi.ui.player.controls
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
-import eu.kanade.tachiyomi.ui.player.controls.components.AutoPlaySwitch
 import eu.kanade.tachiyomi.ui.player.controls.components.ControlsButton
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.rounded.MoreVert
 import mihon.icons.materialsymbols.rounded.MusicNote
+import mihon.icons.materialsymbols.rounded.Settings
+import mihon.icons.materialsymbols.rounded.Subtitles
 import mihon.icons.materialsymbols.roundedfilled.HighQuality
-import mihon.icons.materialsymbols.roundedfilled.Subtitles
 import tachiyomi.presentation.core.components.material.padding
+
+private val DiagonalExpandIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "DiagonalExpand",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            fill = null,
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            // Diagonal line
+            moveTo(5f, 5f)
+            lineTo(19f, 19f)
+            // Top-left arrowhead
+            moveTo(11f, 5f)
+            lineTo(5f, 5f)
+            lineTo(5f, 11f)
+            // Bottom-right arrowhead
+            moveTo(13f, 19f)
+            lineTo(19f, 19f)
+            lineTo(19f, 13f)
+        }
+    }.build()
+}
 
 @Composable
 fun TopRightPlayerControls(
-    // auto-play
-    autoPlayEnabled: Boolean,
-    onToggleAutoPlay: (Boolean) -> Unit,
-
     // subtitles
     onSubtitlesClick: () -> Unit,
     onSubtitlesLongClick: () -> Unit,
@@ -53,49 +65,55 @@ fun TopRightPlayerControls(
     onQualityClick: () -> Unit,
     isEpisodeOnline: Boolean?,
 
-    // more
+    // aspect / resize
+    onAspectClick: () -> Unit,
+
+    // settings / more
     onMoreClick: () -> Unit,
     onMoreLongClick: () -> Unit,
 
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier,
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Absolute.SpaceEvenly,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        AutoPlaySwitch(
-            isChecked = autoPlayEnabled,
-            onToggleAutoPlay = onToggleAutoPlay,
-            modifier = Modifier
-                .padding(vertical = MaterialTheme.padding.medium, horizontal = MaterialTheme.padding.mediumSmall)
-                .size(width = 48.dp, height = 24.dp),
-        )
         ControlsButton(
-            icon = MaterialSymbols.RoundedFilled.Subtitles,
+            icon = MaterialSymbols.Rounded.Subtitles,
             onClick = onSubtitlesClick,
             onLongClick = onSubtitlesLongClick,
-            horizontalSpacing = MaterialTheme.padding.mediumSmall,
+            iconSize = 23.dp,
+            horizontalSpacing = MaterialTheme.padding.small,
         )
         ControlsButton(
             icon = MaterialSymbols.Rounded.MusicNote,
             onClick = onAudioClick,
             onLongClick = onAudioLongClick,
-            horizontalSpacing = MaterialTheme.padding.mediumSmall,
+            iconSize = 23.dp,
+            horizontalSpacing = MaterialTheme.padding.small,
         )
         if (isEpisodeOnline == true) {
             ControlsButton(
                 icon = MaterialSymbols.RoundedFilled.HighQuality,
                 onClick = onQualityClick,
                 onLongClick = onQualityClick,
-                horizontalSpacing = MaterialTheme.padding.mediumSmall,
+                iconSize = 23.dp,
+                horizontalSpacing = MaterialTheme.padding.small,
             )
         }
         ControlsButton(
-            icon = MaterialSymbols.Rounded.MoreVert,
+            icon = DiagonalExpandIcon,
+            onClick = onAspectClick,
+            iconSize = 22.dp,
+            horizontalSpacing = MaterialTheme.padding.small,
+        )
+        ControlsButton(
+            icon = MaterialSymbols.Rounded.Settings,
             onClick = onMoreClick,
             onLongClick = onMoreLongClick,
-            horizontalSpacing = MaterialTheme.padding.mediumSmall,
+            iconSize = 23.dp,
+            horizontalSpacing = MaterialTheme.padding.small,
         )
     }
 }

@@ -9,19 +9,19 @@ class QualityLabelFormatterTest {
     @Test
     fun mapsAniPmResolutionAndBitrateStringsToQualityTiers() {
         assertEquals(
-            "FULL HD",
+            "1080p",
             formatVideoQualityLabel(Video(videoUrl = "https://a", videoTitle = "1080p (1920x1080) · 4.50 Mbps")),
         )
         assertEquals(
-            "HD",
+            "720p",
             formatVideoQualityLabel(Video(videoUrl = "https://b", videoTitle = "720p (1280x720) · 1.80 Mbps")),
         )
         assertEquals(
-            "MID",
+            "480p",
             formatVideoQualityLabel(Video(videoUrl = "https://c", videoTitle = "480p · 950 kbps")),
         )
         assertEquals(
-            "LOW",
+            "360p",
             formatVideoQualityLabel(Video(videoUrl = "https://d", videoTitle = "360p (420 kbps)")),
         )
     }
@@ -29,19 +29,19 @@ class QualityLabelFormatterTest {
     @Test
     fun mapsBitrateOnlyStreamsToQualityTiers() {
         assertEquals(
-            "FULL HD",
+            "1080p",
             formatVideoQualityLabel(Video(videoUrl = "https://a", videoTitle = "4.20 Mbps")),
         )
         assertEquals(
-            "HD",
+            "720p",
             formatVideoQualityLabel(Video(videoUrl = "https://b", videoTitle = "2000 kbps")),
         )
         assertEquals(
-            "MID",
+            "480p",
             formatVideoQualityLabel(Video(videoUrl = "https://c", videoTitle = "900 kbps")),
         )
         assertEquals(
-            "LOW",
+            "360p",
             formatVideoQualityLabel(Video(videoUrl = "https://d", videoTitle = "400 kbps")),
         )
     }
@@ -49,15 +49,15 @@ class QualityLabelFormatterTest {
     @Test
     fun preservesAudioAndServerTagsWhileStrippingBitrate() {
         assertEquals(
-            "FULL HD · [Sub]",
+            "1080p · Sub",
             formatVideoQualityLabel(Video(videoUrl = "https://a", videoTitle = "[Sub] 1080p (1920x1080) - 4.10 Mbps")),
         )
         assertEquals(
-            "HD · [Dub]",
+            "720p · Dub",
             formatVideoQualityLabel(Video(videoUrl = "https://b", videoTitle = "[Dub] 1.85 Mbps")),
         )
         assertEquals(
-            "FULL HD · Vidstreaming",
+            "1080p · Vidstreaming",
             formatVideoQualityLabel(Video(videoUrl = "https://c", videoTitle = "Vidstreaming - 1080p")),
         )
     }
@@ -69,7 +69,7 @@ class QualityLabelFormatterTest {
             formatVideoQualityLabel(Video(videoUrl = "file://ep1.mp4", videoTitle = "Local source: /ep1.mp4")),
         )
         assertEquals(
-            "FULL HD",
+            "1080p",
             formatVideoQualityLabel(
                 Video(videoUrl = "https://a", videoTitle = "", resolution = 1080, bitrate = 4_500_000),
             ),

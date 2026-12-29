@@ -1,52 +1,42 @@
-/*
- * Copyright 2024 Abdallah Mehiz
- * https://github.com/abdallahmehiz/mpvKt
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package eu.kanade.tachiyomi.ui.player.controls.components
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import dev.vivvvek.seeker.Seeker
-import dev.vivvvek.seeker.SeekerDefaults
+import androidx.compose.ui.unit.sp
 import dev.vivvvek.seeker.Segment
 import eu.kanade.tachiyomi.animesource.model.ChapterType
 import eu.kanade.tachiyomi.ui.player.controls.LocalPlayerButtonsClickEvent
 import `is`.xyz.mpv.Utils
-import tachiyomi.presentation.core.components.material.padding
 
 @Immutable
 data class IndexedSegment(
@@ -63,6 +53,12 @@ data class IndexedSegment(
     fun toSegment(): Segment = Segment(name, start, color)
 }
 
+/**
+ * Apple TV-style capsule playback timeline:
+ * - Clean thick white progress bar (`7.dp`) with no protruding thumb dot.
+ * - Expands smoothly to `14.dp` while seeking/dragging.
+ * - Timers sit cleanly right underneath on left and right.
+ */
 @Composable
 fun SeekbarWithTimers(
     playerPosition: Float,
@@ -81,67 +77,145 @@ fun SeekbarWithTimers(
     modifier: Modifier = Modifier,
 ) {
     var internalSeekPosition by remember { mutableFloatStateOf(0f) }
-    val position = if (isGestureSeeking) {
-        seekPosition
-    } else if (isSeeking) {
-        internalSeekPosition
-    } else {
-        playerPosition
-    }
-    val clickEvent = LocalPlayerButtonsClickEvent.current
-    Row(
-        modifier = modifier.height(40.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
-    ) {
-        VideoTimer(
-            value = position,
-            timersInverted.first,
-            onClick = {
-                clickEvent()
-                positionTimerOnClick()
-            },
-            modifier = Modifier.width(92.dp),
-        )
-        Seeker(
-            value = position.coerceIn(0f, duration),
-            range = 0f..duration,
-            onValueChange = {
-                internalSeekPosition = it
-                onValueChange(it)
-            },
-            onValueChangeFinished = {
-                onValueChangeFinished(internalSeekPosition)
-            },
-            readAheadValue = readAheadValue,
-            segments = chapters
-                .filter { it.start in 0f..duration }
-                .let {
-                    // add an extra segment at 0 if it doesn't exist.
-                    if (it.isNotEmpty() && it[0].start != 0f) {
-                        listOf(Segment("", 0f)) + it
-                    } else {
-                        it
-                    } + it
-                },
-            modifier = Modifier.weight(1f),
-            colors = SeekerDefaults.seekerColors(
-                progressColor = MaterialTheme.colorScheme.primary,
-                thumbColor = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.background,
-                readAheadColor = MaterialTheme.colorScheme.inversePrimary,
-            ),
-        )
+    var isDragging by remember { mutableStateOf(false) }
+    var trackWidthPx by remember { mutableFloatStateOf(1f) }
 
-        VideoTimer(
-            value = if (timersInverted.second) -remaining else duration,
-            isInverted = timersInverted.second,
-            onClick = {
-                clickEvent()
-                durationTimerOnCLick()
-            },
-            modifier = Modifier.width(92.dp),
-        )
+    val activeSeeking = isDragging || isSeeking || isGestureSeeking
+    val position = when {
+        isGestureSeeking -> seekPosition
+        isDragging || isSeeking -> internalSeekPosition
+        else -> playerPosition
+    }.coerceIn(0f, duration.coerceAtLeast(0f))
+
+    val progressFraction = if (duration > 0f) (position / duration).coerceIn(0f, 1f) else 0f
+    val bufferedFraction = if (duration > 0f) (readAheadValue / duration).coerceIn(0f, 1f) else 0f
+
+    val barHeight by animateDpAsState(
+        targetValue = if (activeSeeking) 14.dp else 7.dp,
+        animationSpec = tween(durationMillis = 150),
+        label = "seekbar_thickness",
+    )
+
+    val clickEvent = LocalPlayerButtonsClickEvent.current
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+    ) {
+        // Generous touch target wrapping the capsule track
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .onSizeChanged { trackWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+                .pointerInput(duration) {
+                    if (duration <= 0f) return@pointerInput
+                    detectTapGestures { offset ->
+                        val fraction = (offset.x / trackWidthPx).coerceIn(0f, 1f)
+                        val target = fraction * duration
+                        internalSeekPosition = target
+                        onValueChange(target)
+                        onValueChangeFinished(target)
+                    }
+                }
+                .pointerInput(duration) {
+                    if (duration <= 0f) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            val fraction = (offset.x / trackWidthPx).coerceIn(0f, 1f)
+                            val target = fraction * duration
+                            internalSeekPosition = target
+                            onValueChange(target)
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val fraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
+                            val target = fraction * duration
+                            internalSeekPosition = target
+                            onValueChange(target)
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                            onValueChangeFinished(internalSeekPosition)
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            onValueChangeFinished(internalSeekPosition)
+                        },
+                    )
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            // Track background
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(barHeight)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.28f)),
+            ) {
+                // Buffered / read-ahead bar
+                if (bufferedFraction > progressFraction) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(bufferedFraction)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.42f)),
+                    )
+                }
+                // Filled progress bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(progressFraction)
+                        .clip(CircleShape)
+                        .background(Color.White),
+                )
+                // Chapter break markers
+                if (duration > 0f && chapters.isNotEmpty()) {
+                    androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxWidth().fillMaxHeight()) {
+                        val markerWidth = 2.dp.toPx()
+                        chapters.forEach { chapter ->
+                            if (chapter.start > 0f && chapter.start < duration) {
+                                val x = (chapter.start / duration).coerceIn(0f, 1f) * size.width
+                                drawRect(
+                                    color = Color(0xCC000000),
+                                    topLeft = androidx.compose.ui.geometry.Offset(x - markerWidth / 2f, 0f),
+                                    size = androidx.compose.ui.geometry.Size(markerWidth, size.height),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Left & right timers tucked right underneath the bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            VideoTimer(
+                value = position,
+                isInverted = timersInverted.first,
+                onClick = {
+                    clickEvent()
+                    positionTimerOnClick()
+                },
+            )
+            VideoTimer(
+                value = if (timersInverted.second) -remaining else duration,
+                isInverted = timersInverted.second,
+                onClick = {
+                    clickEvent()
+                    durationTimerOnCLick()
+                },
+            )
+        }
     }
 }
 
@@ -150,41 +224,21 @@ fun VideoTimer(
     value: Float,
     isInverted: Boolean,
     modifier: Modifier = Modifier,
-    color: Color = Color.White,
+    color: Color = Color.White.copy(alpha = 0.85f),
     onClick: () -> Unit = {},
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     Text(
         modifier = modifier
-            .fillMaxHeight()
             .clickable(
                 interactionSource = interactionSource,
-                indication = ripple(),
+                indication = null,
                 onClick = onClick,
             )
-            .wrapContentHeight(Alignment.CenterVertically),
+            .padding(horizontal = 2.dp, vertical = 2.dp),
         text = Utils.prettyTime(value.toInt(), isInverted),
         color = color,
-        textAlign = TextAlign.Center,
-    )
-}
-
-@Preview
-@Composable
-private fun PreviewSeekBar() {
-    SeekbarWithTimers(
-        5f,
-        5f,
-        false,
-        false,
-        20f,
-        15f,
-        4f,
-        {},
-        {},
-        Pair(false, true),
-        {},
-        {},
-        listOf(),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
     )
 }

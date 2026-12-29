@@ -47,7 +47,7 @@ class DiscordRPCExternalAsset(
     }
 
     private suspend fun resolveViaDiscordApi(imageUrl: String): String? {
-        if (token.isBlank()) return null
+        if (token.isBlank() || externalAssetsDeniedTokens.contains(token)) return null
         val payload = buildJsonObject {
             putJsonArray("urls") { add(imageUrl) }
         }.toString()
@@ -64,7 +64,12 @@ class DiscordRPCExternalAsset(
                 }
                 val body = res.body.string()
                 if (!res.isSuccessful) {
-                    // Do not log out on external-assets HTTP errors; Discord may deny third-party app assets cleanly.
+                    if (res.code == 401 || res.code == 403) {
+                        // Discord may deny external-assets even for a valid Gateway token; skip it and use proxy fallback.
+                        externalAssetsDeniedTokens.add(token)
+                        logcat(LogPriority.WARN) { "Discord external-assets HTTP ${res.code} — using proxy fallback" }
+                        return null
+                    }
                     logcat(LogPriority.WARN) { "Discord external-assets HTTP ${res.code} - $body" }
                     return null
                 }
@@ -120,6 +125,7 @@ class DiscordRPCExternalAsset(
 
     companion object {
         private const val KIZZY_IMAGE_PROXY_URL = "https://kizzy-api.cjjdxhdjd.workers.dev/image"
+        private val externalAssetsDeniedTokens = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
         internal val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()

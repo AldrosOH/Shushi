@@ -21,13 +21,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.util.fastMap
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.connection.service.ConnectionPreferences
 import eu.kanade.presentation.category.visualName
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
-import eu.kanade.tachiyomi.util.system.toast
+import eu.kanade.tachiyomi.data.connection.discord.DiscordIpcTransport
 import kotlinx.coroutines.runBlocking
 import mihon.app.di.appGraph
 import mihon.icons.materialsymbols.MaterialSymbols
@@ -59,28 +57,11 @@ object SettingsDiscordScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val context = LocalContext.current
-        val navigator = LocalNavigator.currentOrThrow
         val connectionPreferences = remember { context.appGraph.connectionPreferences }
-        val connectionManager = remember { context.appGraph.connectionManager }
         val enableDRPCPref = connectionPreferences.enableDiscordRPC
-        val discordRPCStatus = connectionPreferences.discordRPCStatus
-
         val enableDRPC by enableDRPCPref.collectAsState()
-
-        var dialog by remember { mutableStateOf<Any?>(null) }
-        dialog?.run {
-            when (this) {
-                is LogoutConnectionDialog -> {
-                    ConnectionLogoutDialog(
-                        connection = connection,
-                        onDismissRequest = {
-                            dialog = null
-                            enableDRPCPref.set(false)
-                            navigator.pop()
-                        },
-                    )
-                }
-            }
+        val discordAppFound = remember(context) {
+            DiscordIpcTransport.findRpcComponent(context) != null
         }
 
         return listOf(
@@ -90,19 +71,17 @@ object SettingsDiscordScreen : SearchableSettings {
                     Preference.PreferenceItem.SwitchPreference(
                         preference = enableDRPCPref,
                         title = stringResource(AMMR.strings.pref_enable_discord_rpc),
+                        subtitle = if (discordAppFound) {
+                            "Connects via the installed Discord app"
+                        } else {
+                            "Discord app not found on this device"
+                        },
                     ),
-                    Preference.PreferenceItem.ListPreference(
-                        preference = discordRPCStatus,
-                        title = stringResource(AMMR.strings.pref_discord_status),
-                        entries = mapOf(
-                            -1 to stringResource(AMMR.strings.pref_discord_dnd),
-                            0 to stringResource(AMMR.strings.pref_discord_idle),
-                            1 to stringResource(AMMR.strings.pref_discord_online),
-                        ),
-                        visible = enableDRPC,
-                        onValueChanged = {
-                            context.toast(MR.strings.requires_app_restart)
-                            true
+                    Preference.PreferenceItem.InfoPreference(
+                        if (discordAppFound) {
+                            "No login required in Shushi — just stay signed in to the Discord app on your phone."
+                        } else {
+                            "Install and sign in to the Discord app on your phone to show Rich Presence."
                         },
                     ),
                 ),
@@ -114,10 +93,6 @@ object SettingsDiscordScreen : SearchableSettings {
             getCustomizationGroup(
                 connectionPreferences = connectionPreferences,
                 enabled = enableDRPC,
-            ),
-            Preference.PreferenceItem.TextPreference(
-                title = stringResource(MR.strings.logout),
-                onClick = { dialog = LogoutConnectionDialog(connectionManager.discord) },
             ),
         )
     }

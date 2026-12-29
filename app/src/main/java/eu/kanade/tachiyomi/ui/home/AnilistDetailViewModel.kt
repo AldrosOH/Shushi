@@ -319,9 +319,24 @@ class AnilistDetailViewModel(
                             ?: current.heroArtUrl
                             ?: initialAnime.bannerImage
                             ?: initialAnime.coverImage
+                        val updatedEpisodes = if (!bannerArtUrl.isNullOrBlank()) {
+                            current.episodes.map { ep ->
+                                val isGenericFallback = ep.thumbnail.isNullOrBlank() ||
+                                    ep.thumbnail == initialAnime.bannerImage ||
+                                    ep.thumbnail == initialAnime.coverImage
+                                if (isGenericFallback && !ep.isUnreleased) {
+                                    ep.copy(thumbnail = bannerArtUrl)
+                                } else {
+                                    ep
+                                }
+                            }
+                        } else {
+                            current.episodes
+                        }
                         current.copy(
                             titleLogoUrl = nextLogo,
                             heroArtUrl = resolvedHero,
+                            episodes = updatedEpisodes,
                             isResolvingHeroArt = false,
                         )
                     }
@@ -1270,7 +1285,10 @@ class AnilistDetailViewModel(
         if (count <= 0 && (effectiveNextEp == null || nextAiringAt == null)) return emptyList()
 
         val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
-        val fallbackThumb = anime.bannerImage ?: anime.coverImage
+        val fallbackThumb = anilistRepository.peekCachedHeroArtUrl(anime.id)?.takeIf { it.isNotBlank() }
+            ?: detailLoadState.value.heroArtUrl?.takeIf { it.isNotBlank() }
+            ?: anime.bannerImage?.takeIf { it.isNotBlank() }
+            ?: anime.coverImage
 
         val released = if (count > 0) {
             (1..count).map { num ->
@@ -1372,7 +1390,10 @@ class AnilistDetailViewModel(
         if (count <= 0) return emptyList()
 
         val fallbackDuration = anime.durationMinutes?.let { "${it}m" }
-        val fallbackThumb = anime.bannerImage ?: anime.coverImage
+        val fallbackThumb = anilistRepository.peekCachedHeroArtUrl(anime.id)?.takeIf { it.isNotBlank() }
+            ?: detailLoadState.value.heroArtUrl?.takeIf { it.isNotBlank() }
+            ?: anime.bannerImage?.takeIf { it.isNotBlank() }
+            ?: anime.coverImage
 
         return (1..count).map { num ->
             val kitsu = kitsuByNumber[num]

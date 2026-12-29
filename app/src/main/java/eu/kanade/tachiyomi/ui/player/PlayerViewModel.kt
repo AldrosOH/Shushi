@@ -625,6 +625,9 @@ class PlayerViewModel(
             is PlayerEvent.Seek -> {
                 updateSeekPos(event.position.toFloat())
             }
+            is PlayerEvent.SeekBy -> {
+                seekBy(event.offset)
+            }
             is PlayerEvent.SeekFinished -> {
                 updatePlaybackData { it.copy(isSeeking = false) }
                 seekTo(event.position)
@@ -3539,6 +3542,13 @@ class PlayerViewModel(
 
     fun seekBy(offset: Int) {
         mpvCommand("seek", offset.toString(), if (smoothSeeking) "relative+exact" else "relative")
+        val duration = playbackData.value.duration
+        if (duration > 0 && !playbackData.value.paused) {
+            val targetPos = (playbackData.value.position + offset).coerceIn(0, duration)
+            viewModelScope.launch {
+                _eventFlow.emit(Event.UpdateDiscordRPC(false, targetPos))
+            }
+        }
     }
 
     fun seekTo(position: Int) {
@@ -3556,6 +3566,14 @@ class PlayerViewModel(
         setPropertyInt("chapter", index)
         dismissSheet()
         unpause()
+        val targetPos = mpv.getPropertyNode("chapter-list")
+            ?.toObject<List<ChapterNode>>(json)
+            ?.getOrNull(index)
+            ?.time
+            ?.toInt()
+        viewModelScope.launch {
+            _eventFlow.emit(Event.UpdateDiscordRPC(false, targetPos))
+        }
     }
 
     private var lastThumbnailFetch = 0L
@@ -4148,9 +4166,18 @@ class PlayerViewModel(
         }
     }
 
-    private fun skipIntro(chapterName: String) {
+    private fun skipIntro(chapterName: String, targetPosition: Int? = null) {
         mpvCommand("add", "chapter", "1")
         showSeekText(true, context.stringResource(AYMR.strings.player_intro_skipped, chapterName))
+        viewModelScope.launch {
+            if (!playbackData.value.paused) {
+                val pos = targetPosition ?: run {
+                    delay(150L)
+                    mpv.getPropertyDouble("time-pos")?.toInt()
+                }
+                _eventFlow.emit(Event.UpdateDiscordRPC(false, pos))
+            }
+        }
     }
 
     private fun updateSkipIntroButton(chapterType: ChapterType) {
@@ -4179,7 +4206,7 @@ class PlayerViewModel(
         }
 
         updatePlaybackData { it.copy(netflixTimeout = null) }
-        skipIntro(chapter.chapterTitle)
+        skipIntro(chapter.chapterTitle, chapterList.getOrNull(chapterIndex + 1)?.time?.toInt())
     }
 
     /**
@@ -4376,6 +4403,7 @@ class PlayerViewModel(
         data object PlayPause : PlayerEvent
         data object ResetTransform : PlayerEvent
         data class Seek(val position: Int) : PlayerEvent
+        data class SeekBy(val offset: Int) : PlayerEvent
         data class SeekFinished(val position: Int) : PlayerEvent
         data class SetAutoPlay(val value: Boolean) : PlayerEvent
         data class SetPanel(val panel: Panels) : PlayerEvent

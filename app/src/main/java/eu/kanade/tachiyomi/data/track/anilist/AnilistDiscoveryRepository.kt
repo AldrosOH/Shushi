@@ -399,6 +399,7 @@ class AnilistDiscoveryRepository(
         boundedMap<Int, Triple<HomeAnilistAnime, Int?, List<AnilistRelationEntry>>>(250)
     private val tvdbLogoCache = boundedMap<Int, String>(250)
     private val anipmArtCache = boundedMap<Int, AnipmArtResult>(250)
+    private val anipmAltTitlesCache = boundedMap<Int, List<String>>(200)
     private val anipmInFlight = ConcurrentHashMap<Int, CompletableDeferred<AnipmArtResult?>>()
     private val animeArcsCache = boundedMap<Int, List<AnimeArc>>(150)
     private val imdbIdCache = boundedMap<Int, String>(250)
@@ -630,6 +631,21 @@ class AnilistDiscoveryRepository(
 
     fun peekCachedTitleLogo(anilistId: Int): String? {
         return tvdbLogoCache[anilistId] ?: anipmArtCache[anilistId]?.logoUrl
+    }
+
+    suspend fun resolveCachedTitleLogoUrl(animeTitle: String): String? = withContext(Dispatchers.IO) {
+        val raw = animeTitle.trim()
+        if (raw.isBlank()) return@withContext null
+        val key = canonicalContinueTitleKey(raw)
+        knownAnimeMetaCache.values
+            .firstOrNull { matchesCanonicalAnilistTitle(it, key) }
+            ?.id
+            ?.let(::peekCachedTitleLogo)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return@withContext it }
+
+        val matched = findCanonicalMatch(raw) ?: return@withContext null
+        peekCachedTitleLogo(matched.id)?.takeIf { it.isNotBlank() }
     }
 
     fun peekCachedHeroArtUrl(anilistId: Int): String? {
@@ -2359,14 +2375,15 @@ class AnilistDiscoveryRepository(
             kitsuEpisodesCache[anime.id]?.let { return@withContext it }
         }
 
-        val (aniZipEpisodes, taizenEpisodes) = coroutineScope {
+        val (aniZipEpisodes, anipmEpisodes, taizenEpisodes) = coroutineScope {
             val aniZipDeferred = async { fetchAniZipEpisodesMetadata(anime, forceRefresh = forceRefresh) }
+            val anipmDeferred = async { fetchAnipmEpisodesMetadata(anime.id) }
             val taizenDeferred = async { fetchTaizenEpisodesMetadata(anime) }
-            aniZipDeferred.await() to taizenDeferred.await()
+            Triple(aniZipDeferred.await(), anipmDeferred.await(), taizenDeferred.await())
         }
 
-        // Prioritize AniZip (TVDB screencaps + English titles) over Taizen so reliable previews appear first
-        var merged = mergeEpisodeMetadata(aniZipEpisodes, taizenEpisodes)
+        // Prioritize AniZip (TVDB screencaps + English titles), then AniPM per-episode stills, then Taizen
+        var merged = mergeEpisodeMetadata(aniZipEpisodes, anipmEpisodes, taizenEpisodes)
         val effectiveKnownCount = knownEpisodeCount ?: anime.episodes
         val isReleasing = anime.status == "RELEASING"
 
@@ -2378,7 +2395,7 @@ class AnilistDiscoveryRepository(
                 count = KITSU_PAGE_LIMIT * 2,
             )
             if (initialChunk.isNotEmpty()) {
-                merged = mergeEpisodeMetadata(aniZipEpisodes, initialChunk, taizenEpisodes)
+                merged = mergeEpisodeMetadata(aniZipEpisodes, anipmEpisodes, initialChunk, taizenEpisodes)
             }
         }
 
@@ -2386,6 +2403,59 @@ class AnilistDiscoveryRepository(
             kitsuEpisodesCache[anime.id] = merged
         }
         merged
+    }
+
+    /**
+     * Fetches per-episode metadata (including real per-episode thumbnails `/api/anime/art/still/{id}/{ep}`)
+     * from AniPM as a fallback when AniList/AniZip lack episode previews.
+     */
+    private suspend fun fetchAnipmEpisodesMetadata(anilistId: Int): List<KitsuEpisodeMeta> {
+        return try {
+            val headers = Headers.headersOf("Referer", "https://anipm.pk/")
+            val url = "https://anipm.pk/api/anime/ani/$anilistId?routes=e4"
+            val body = metadataClient.newCall(GET(url, headers))
+                .awaitSuccess()
+                .use { it.body.string() }
+            val episodesArr = json.parseToJsonElement(body).jsonObject["episodes"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonArray
+                ?: return emptyList()
+
+            episodesArr.mapNotNull { elem ->
+                val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@mapNotNull null
+                val num = obj["number"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                    ?: return@mapNotNull null
+                val rawTitle = obj["title"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val rawThumb = obj["thumbnail"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val fullThumb = when {
+                    rawThumb == null -> null
+                    rawThumb.startsWith("http://", ignoreCase = true) ||
+                        rawThumb.startsWith("https://", ignoreCase = true) -> rawThumb
+                    rawThumb.startsWith("/") -> "https://anipm.pk$rawThumb"
+                    else -> "https://anipm.pk/$rawThumb"
+                }
+                val runtime = obj["runtime"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                val desc = obj["description"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val aired = obj["aired"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+
+                KitsuEpisodeMeta(
+                    number = num,
+                    title = rawTitle ?: "Episode $num",
+                    thumbnail = fullThumb,
+                    durationMinutes = runtime,
+                    synopsis = desc,
+                    airDate = aired,
+                )
+            }.distinctBy { it.number }.sortedBy { it.number }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     /**
@@ -2435,6 +2505,62 @@ class AnilistDiscoveryRepository(
         return parseAniZipEpisodesFromJson(root)
     }
 
+    /**
+     * Fetches alternate English/romaji titles from AniPM (`providerTitles`) for an exact
+     * AniList/MAL ID match so extensions that use a different title (e.g.
+     * "There Is Also a Hole in the Student Organization!" vs
+     * "Even the Student Council Has Its Holes!") still match cleanly.
+     */
+    suspend fun fetchAnipmAlternateTitles(
+        anilistId: Int,
+        idMal: Int?,
+        queryTitle: String,
+    ): List<String> = withContext(Dispatchers.IO) {
+        anipmAltTitlesCache[anilistId]?.let { return@withContext it }
+        val cleanQuery = sanitizeTitleForAnilistSearch(queryTitle).trim()
+        if (cleanQuery.isBlank()) return@withContext emptyList()
+
+        val result = try {
+            val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
+            val url = "https://anipm.pk/api/anime/search?q=$encoded"
+            val body = metadataClient.newCall(GET(url))
+                .awaitSuccess()
+                .use { it.body.string() }
+            val items = json.parseToJsonElement(body).jsonObject["items"]
+                ?.takeIf { it !is JsonNull }
+                ?.jsonArray
+                ?: return@withContext emptyList()
+
+            val matched = items.firstOrNull { elem ->
+                val obj = elem.takeIf { it !is JsonNull }?.jsonObject ?: return@firstOrNull false
+                val alId = obj["anilistId"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.toIntOrNull()
+                val malId = obj["malId"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.intOrNull
+                alId == anilistId || (idMal != null && malId == idMal)
+            }?.jsonObject ?: return@withContext emptyList()
+
+            val rawTitles = buildList {
+                matched["title"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.let(::add)
+                matched["providerTitles"]?.takeIf { it !is JsonNull }?.jsonArray?.forEach { t ->
+                    t.takeIf { it !is JsonNull }?.jsonPrimitive?.content?.let(::add)
+                }
+            }
+            rawTitles
+                .map { it.trim() }
+                .filter { title ->
+                    title.length >= 3 && title.any { it in 'A'..'Z' || it in 'a'..'z' } &&
+                        title.count { it.code < 0x0250 } >= (title.length * 0.7)
+                }
+                .distinctBy { normalizeAnimeTitle(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext emptyList()
+        }
+
+        anipmAltTitlesCache[anilistId] = result
+        result
+    }
+
     private fun parseAniZipEpisodesFromJson(root: JsonObject): List<KitsuEpisodeMeta> {
         return try {
             val episodesObj = root["episodes"]
@@ -2450,7 +2576,7 @@ class AnilistDiscoveryRepository(
                 if (isSpecial || seasonNumber == 0) return@mapNotNull null
 
                 val titleObj = obj["title"]?.takeIf { it !is JsonNull }?.jsonObject
-                val rawTitle = listOf("en", "x-jat", "ja").firstNotNullOfOrNull { lang ->
+                val rawTitle = listOf("en", "x-jat").firstNotNullOfOrNull { lang ->
                     titleObj?.get(lang)?.takeIf { it !is JsonNull }?.jsonPrimitive?.content
                         ?.trim()
                         ?.takeIf { it.isNotEmpty() }

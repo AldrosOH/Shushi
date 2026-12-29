@@ -104,4 +104,30 @@ class AnilistCanonicalMatchTest {
             scoreSeasonAwareCandidate("Blue Box Season 1", season2Targets, rootNorms, seasonNumber = 2).score,
         )
     }
+
+    @Test
+    fun seasonThreeRejectsZeroAndMovieVariantsForJjk() {
+        val jjkS3Targets = listOf(
+            "Jujutsu Kaisen Season 3",
+            "Jujutsu Kaisen Season 3: The Culling Game Part 1",
+        )
+        val rootNorms = setOf("jujutsu kaisen")
+
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Jujutsu Kaisen 0", jjkS3Targets, rootNorms, seasonNumber = 3).score,
+        )
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Jujutsu Kaisen 0 Movie", jjkS3Targets, rootNorms, seasonNumber = 3).score,
+        )
+        assertEquals(
+            0,
+            scoreSeasonAwareCandidate("Jujutsu Kaisen Movie", jjkS3Targets, rootNorms, seasonNumber = 3).score,
+        )
+        assertEquals(
+            100,
+            scoreSeasonAwareCandidate("Jujutsu Kaisen Season 3", jjkS3Targets, rootNorms, seasonNumber = 3).score,
+        )
+    }
 }

@@ -103,5 +103,5 @@ class PlayerPreferences(
 
     // Old
 
-    val autoplayEnabled: Preference<Boolean> = preferenceStore.getBoolean("pref_auto_play_enabled", false)
+    val autoplayEnabled: Preference<Boolean> = preferenceStore.getBoolean("pref_auto_play_enabled", true)
 }

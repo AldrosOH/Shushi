@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,35 +21,44 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import eu.kanade.presentation.player.components.PlayerSheet
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Video
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Error
 import mihon.icons.materialsymbols.rounded.KeyboardArrowDown
 import mihon.icons.materialsymbols.rounded.KeyboardArrowUp
 import tachiyomi.i18n.aniyomi.AYMR
-import tachiyomi.presentation.core.components.material.DISABLED_ALPHA
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
+
+private val QualityCardBg = Color(0xFF262830)
+private val QualitySelectedBg = Color(0x28FFFFFF)
+private val QualityBorder = Color(0x1AFFFFFF)
+private val QualityMutedText = Color(0xFFA0A4B0)
 
 @Stable
 sealed class HosterState(open val name: String) {
@@ -87,22 +98,24 @@ fun QualitySheet(
     modifier: Modifier = Modifier,
 ) {
     PlayerSheet(
-        onDismissRequest = {
-            onDismissRequest()
-        },
+        onDismissRequest = onDismissRequest,
         dismissEvent = dismissSheet,
         modifier = modifier,
     ) {
-        Column {
-            Text(
-                text = stringResource(AYMR.strings.player_sheets_qualities_title),
-                style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.padding(
-                    top = MaterialTheme.padding.medium,
-                    start = MaterialTheme.padding.medium,
-                    bottom = MaterialTheme.padding.extraSmall,
-                ),
-            )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(AYMR.strings.player_sheets_qualities_title),
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
 
             AnimatedVisibility(
                 visible = isLoadingHosters,
@@ -110,29 +123,25 @@ fun QualitySheet(
                 exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
             ) {
                 Box(
-                    modifier = modifier
+                    modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = MaterialTheme.padding.medium),
+                        .padding(vertical = 28.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator()
+                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp)
                 }
             }
 
             val qualitySheetPadding = PaddingValues(
-                bottom = MaterialTheme.padding.medium,
-                start = MaterialTheme.padding.medium,
-                end = MaterialTheme.padding.medium,
+                bottom = 20.dp,
+                start = 16.dp,
+                end = 16.dp,
             )
 
             AnimatedVisibility(
                 visible = !isLoadingHosters,
-                enter = fadeIn() + slideInVertically(
-                    initialOffsetY = { it / 2 },
-                ),
-                exit = fadeOut() + slideOutVertically(
-                    targetOffsetY = { it / 2 },
-                ),
+                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
+                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 2 }),
             ) {
                 if (hosterState.size == 1 &&
                     hosterState.first().name == Hoster.NO_HOSTER_LIST &&
@@ -143,7 +152,7 @@ fun QualitySheet(
                         videoState = (hosterState.first() as HosterState.Ready).videoState,
                         selectedVideoIndex = selectedVideoIndex.second,
                         onClickVideo = onClickVideo,
-                        modifier = modifier.padding(paddingValues = qualitySheetPadding),
+                        modifier = Modifier.padding(paddingValues = qualitySheetPadding),
                     )
                 } else {
                     QualitySheetHosterContent(
@@ -153,7 +162,7 @@ fun QualitySheet(
                         onClickHoster = onClickHoster,
                         onClickVideo = onClickVideo,
                         displayHosters = displayHosters,
-                        modifier = modifier.padding(paddingValues = qualitySheetPadding),
+                        modifier = Modifier.padding(paddingValues = qualitySheetPadding),
                     )
                 }
             }
@@ -169,7 +178,10 @@ fun QualitySheetVideoContent(
     onClickVideo: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    LazyColumn(modifier = modifier.fillMaxWidth()) {
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         itemsIndexed(videoList) { videoIdx, video ->
             VideoTrack(
                 video = video,
@@ -204,7 +216,10 @@ fun QualitySheetHosterContent(
         state is HosterState.Ready && state.videoList.isEmpty()
     }
 
-    LazyColumn(modifier = modifier.fillMaxWidth()) {
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         hosterContent(
             hosters = validHosters,
             expandedState = expandedState,
@@ -246,30 +261,30 @@ internal fun LazyListScope.hosterContent(
         val isExpanded = expandedState.getOrNull(hosterIdx) ?: false
 
         item {
-            HosterTrack(
-                hoster = hoster,
-                selected = selectedVideoIndex.first == hosterIdx,
-                isExpanded = isExpanded,
-                onClick = { onClickHoster(hosterIdx) },
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HosterTrack(
+                    hoster = hoster,
+                    selected = selectedVideoIndex.first == hosterIdx,
+                    isExpanded = isExpanded,
+                    onClick = { onClickHoster(hosterIdx) },
+                )
 
-            AnimatedVisibility(
-                visible = hoster is HosterState.Ready && isExpanded,
-                enter = expandVertically(),
-                exit = shrinkVertically(),
-            ) {
-                (hoster as? HosterState.Ready)?.let {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        it.videoList.forEachIndexed { videoIdx, video ->
-                            VideoTrack(
-                                video = video,
-                                videoState = hoster.videoState[videoIdx],
-                                selected = selectedVideoIndex == Pair(hosterIdx, videoIdx),
-                                onClick = { onClickVideo(hosterIdx, videoIdx) },
-                                noHoster = false,
-                            )
+                AnimatedVisibility(
+                    visible = hoster is HosterState.Ready && isExpanded,
+                    enter = expandVertically(),
+                    exit = shrinkVertically(),
+                ) {
+                    (hoster as? HosterState.Ready)?.let {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            it.videoList.forEachIndexed { videoIdx, video ->
+                                VideoTrack(
+                                    video = video,
+                                    videoState = hoster.videoState[videoIdx],
+                                    selected = selectedVideoIndex == Pair(hosterIdx, videoIdx),
+                                    onClick = { onClickVideo(hosterIdx, videoIdx) },
+                                    noHoster = false,
+                                )
+                            }
                         }
                     }
                 }
@@ -288,39 +303,48 @@ fun HosterTrack(
 ) {
     Row(
         modifier = modifier
-            .height(32.dp)
-            .clickable(onClick = onClick),
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = hoster.name,
-            fontStyle = if (selected) FontStyle.Italic else FontStyle.Normal,
-            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Normal,
-            style = MaterialTheme.typography.bodyMedium,
+            text = hoster.name.replace("[", " ").replace("]", " ").replace(Regex("""\s{2,}"""), " ").trim(),
+            color = Color.White,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(end = MaterialTheme.padding.small),
+            modifier = Modifier.padding(end = 8.dp),
         )
 
         when (hoster) {
             is HosterState.Idle -> {
                 Text(
                     text = stringResource(AYMR.strings.player_hoster_tap_to_load),
-                    modifier = Modifier.alpha(DISABLED_ALPHA),
+                    color = QualityMutedText,
+                    fontSize = 12.sp,
                 )
             }
             is HosterState.Error -> {
                 Text(
                     text = stringResource(AYMR.strings.player_hoster_failed),
-                    modifier = Modifier.alpha(DISABLED_ALPHA),
+                    color = QualityMutedText,
+                    fontSize = 12.sp,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                Icon(MaterialSymbols.Rounded.Error, null, tint = MaterialTheme.colorScheme.error)
+                Icon(
+                    MaterialSymbols.Rounded.Error,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
             }
             is HosterState.Loading -> {
                 Spacer(modifier = Modifier.weight(1f))
                 CircularProgressIndicator(
-                    modifier = Modifier.then(Modifier.size(24.dp)),
+                    color = Color.White,
+                    modifier = Modifier.size(18.dp),
                     strokeWidth = 2.dp,
                 )
             }
@@ -331,14 +355,20 @@ fun HosterTrack(
                         hoster.videoList.size,
                         hoster.videoList.size,
                     ),
-                    modifier = Modifier.alpha(DISABLED_ALPHA),
+                    color = QualityMutedText,
+                    fontSize = 12.sp,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                if (isExpanded) {
-                    Icon(MaterialSymbols.Rounded.KeyboardArrowUp, null)
-                } else {
-                    Icon(MaterialSymbols.Rounded.KeyboardArrowDown, null)
-                }
+                Icon(
+                    imageVector = if (isExpanded) {
+                        MaterialSymbols.Rounded.KeyboardArrowUp
+                    } else {
+                        MaterialSymbols.Rounded.KeyboardArrowDown
+                    },
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
@@ -356,49 +386,61 @@ fun VideoTrack(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
     ) {
-        if (noHoster) {
-            VideoText(
-                video = video,
-                selected = selected,
-                noHoster = true,
-                modifier = Modifier.weight(1f),
-            )
-            VideoIcon(
-                videoState = videoState,
-                noHoster = true,
-            )
-        } else {
-            VideoIcon(
-                videoState = videoState,
-                noHoster = false,
-            )
-            VideoText(
-                video = video,
-                selected = selected,
-                noHoster = false,
-                modifier = Modifier.weight(1f),
-            )
+        Box(
+            modifier = Modifier.width(34.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (selected && videoState != Video.State.LOAD_VIDEO && videoState != Video.State.ERROR) {
+                Icon(
+                    MaterialSymbols.Rounded.Check,
+                    contentDescription = null,
+                    tint = Color(0xFF3B82F6),
+                    modifier = Modifier.size(20.dp),
+                )
+            } else if (videoState == Video.State.LOAD_VIDEO) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else if (videoState == Video.State.ERROR) {
+                Icon(
+                    MaterialSymbols.Rounded.Error,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
+        Text(
+            text = formatVideoQualityLabel(video),
+            fontSize = 16.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = Color.White,
+            overflow = TextOverflow.Ellipsis,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
 @Composable
 private fun VideoIcon(
     videoState: Video.State,
-    noHoster: Boolean,
+    selected: Boolean,
 ) {
     Box(
-        modifier = Modifier.size(if (noHoster) 28.dp else 20.dp),
+        modifier = Modifier.size(20.dp),
         contentAlignment = Alignment.Center,
     ) {
         when (videoState) {
-            Video.State.QUEUE, Video.State.READY -> {}
             Video.State.LOAD_VIDEO -> {
                 CircularProgressIndicator(
+                    color = Color.White,
                     modifier = Modifier.fillMaxSize(),
                     strokeWidth = 2.dp,
                 )
@@ -406,10 +448,20 @@ private fun VideoIcon(
             Video.State.ERROR -> {
                 Icon(
                     MaterialSymbols.Rounded.Error,
-                    null,
+                    contentDescription = null,
                     tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.size(18.dp),
                 )
+            }
+            Video.State.QUEUE, Video.State.READY -> {
+                if (selected) {
+                    Icon(
+                        MaterialSymbols.Rounded.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }
@@ -424,15 +476,12 @@ private fun VideoText(
 ) {
     Text(
         text = formatVideoQualityLabel(video),
-        fontStyle = if (selected) FontStyle.Italic else FontStyle.Normal,
-        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Normal,
-        style = MaterialTheme.typography.bodyMedium,
-        color = if (selected) MaterialTheme.colorScheme.primary else Color.Unspecified,
+        fontSize = 14.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        color = if (selected) Color.White else Color.White.copy(alpha = 0.82f),
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .padding(
-                vertical = if (noHoster) MaterialTheme.padding.small else MaterialTheme.padding.extraSmall,
-            ),
+        maxLines = 1,
+        modifier = modifier,
     )
 }
 
@@ -450,24 +499,32 @@ internal fun formatVideoQualityLabel(video: Video): String {
     val resolutionHeight = extractResolutionHeight(video.resolution, rawTitle)
     val bitrateKbps = extractBitrateKbps(video.bitrate, rawTitle)
 
+    val cleanedRaw = rawTitle
+        .replace("[", " ")
+        .replace("]", " ")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+
     val qualityTier = when {
         resolutionHeight != null -> when {
-            resolutionHeight >= 2160 -> "4K"
-            resolutionHeight >= 1080 -> "FULL HD"
-            resolutionHeight >= 720 -> "HD"
-            resolutionHeight >= 480 -> "MID"
-            else -> "LOW"
+            resolutionHeight >= 2160 -> "2160p"
+            resolutionHeight >= 1440 -> "1440p"
+            resolutionHeight >= 1080 -> "1080p"
+            resolutionHeight >= 720 -> "720p"
+            resolutionHeight >= 480 -> "480p"
+            resolutionHeight >= 360 -> "360p"
+            else -> "${resolutionHeight}p"
         }
         bitrateKbps != null -> when {
-            bitrateKbps >= 3000 -> "FULL HD"
-            bitrateKbps >= 1300 -> "HD"
-            bitrateKbps >= 600 -> "MID"
-            else -> "LOW"
+            bitrateKbps >= 3000 -> "1080p"
+            bitrateKbps >= 1300 -> "720p"
+            bitrateKbps >= 600 -> "480p"
+            else -> "360p"
         }
         else -> null
-    } ?: return rawTitle.ifBlank { "Auto" }
+    } ?: return cleanedRaw.ifBlank { "Auto" }
 
-    val remainingMeta = stripBitrateAndResolution(rawTitle)
+    val remainingMeta = stripBitrateAndResolution(cleanedRaw)
     return if (remainingMeta.isNotEmpty()) {
         "$qualityTier · $remainingMeta"
     } else {
@@ -516,6 +573,8 @@ private fun extractBitrateKbps(explicitBitrate: Int?, title: String): Int? {
 private fun stripBitrateAndResolution(title: String): String {
     if (title.isBlank()) return ""
     val stripped = title
+        .replace("[", " ")
+        .replace("]", " ")
         .replace(BITRATE_REGEX, " ")
         .replace(DIMENSION_REGEX, " ")
         .replace(RESOLUTION_P_REGEX, " ")

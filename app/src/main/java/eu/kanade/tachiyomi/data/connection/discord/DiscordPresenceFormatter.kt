@@ -149,7 +149,7 @@ internal fun buildWatchPresenceTexts(
     }
 
     return WatchPresenceTexts(
-        name = fallbackAppName,
+        name = animeTitle.trim().ifEmpty { fallbackAppName },
         details = cleanCustomMessage.ifEmpty { animeTitle },
         state = finalState,
         largeText = baseLargeText,

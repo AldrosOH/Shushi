@@ -21,7 +21,7 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.tachiyomi.data.connection.Connection
-import eu.kanade.tachiyomi.ui.setting.connection.DiscordLoginScreen
+import eu.kanade.tachiyomi.data.connection.discord.DiscordIpcTransport
 import eu.kanade.tachiyomi.util.system.toast
 import mihon.app.di.appGraph
 import tachiyomi.i18n.MR
@@ -39,19 +39,27 @@ object SettingsConnectionScreen : SearchableSettings {
         val context = LocalContext.current
         val navigator = LocalNavigator.currentOrThrow
         val connectionManager = remember { context.appGraph.connectionManager }
+        val discordAppFound = remember(context) {
+            DiscordIpcTransport.findRpcComponent(context) != null
+        }
 
         return listOf(
             Preference.PreferenceGroup(
                 title = stringResource(AMMR.strings.special_services),
                 preferenceItems = listOf(
                     // AM (DISCORD_RPC) -->
-                    Preference.PreferenceItem.ConnectionPreference(
+                    Preference.PreferenceItem.TextPreference(
                         title = connectionManager.discord.name,
-                        connection = connectionManager.discord,
-                        login = { navigator.push(DiscordLoginScreen()) },
-                        openSettings = { navigator.push(SettingsDiscordScreen) },
+                        subtitle = if (discordAppFound) {
+                            "Discord app detected — no login required"
+                        } else {
+                            "Install the Discord app to enable Rich Presence"
+                        },
+                        onClick = { navigator.push(SettingsDiscordScreen) },
                     ),
-                    Preference.PreferenceItem.InfoPreference(stringResource(AMMR.strings.connection_discord_info)),
+                    Preference.PreferenceItem.InfoPreference(
+                        "Rich Presence connects directly to the Discord app on your phone. No Discord login or token is needed in Shushi.",
+                    ),
                     // <-- AM (DISCORD_RPC)
                 ),
             ),
