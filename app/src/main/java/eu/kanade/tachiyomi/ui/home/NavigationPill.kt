@@ -88,9 +88,12 @@ fun NavigationPill(
     val uiPreferences = remember { context.appGraph.uiPreferences }
     val transparencyEnabled by uiPreferences.navBarTransparencyEnabled.collectAsState()
     val opacityPercent by uiPreferences.navBarTransparencyOpacity.collectAsState()
+    val isFloating by uiPreferences.floatingNavBar.collectAsState()
     val tintAlpha = (opacityPercent / 100f).coerceIn(0.10f, 0.95f)
 
-    val pillItemWidth = (configuration.screenWidthDp / tabs.size).dp
+    val pillHorizontalMargin = if (isFloating) 16.dp else 0.dp
+    val barWidth = (configuration.screenWidthDp.dp - pillHorizontalMargin * 2).coerceAtLeast(220.dp)
+    val pillItemWidth = barWidth / tabs.size
     val pillItemHeight = 32.dp
     val pillIndicatorWidth = (pillItemWidth - 24.dp).coerceIn(48.dp, 68.dp)
 
@@ -121,12 +124,28 @@ fun NavigationPill(
         oldIndex = currentTabIndex
     }
 
-    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+    val pillShape = if (isFloating) RoundedCornerShape(32.dp) else androidx.compose.ui.graphics.RectangleShape
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (isFloating) {
+                    Modifier
+                        .windowInsetsPadding(NavigationBarDefaults.windowInsets)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
         var flickOffsetX by remember { mutableFloatStateOf(0f) }
 
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(pillShape)
                 .selectableGroup()
                 .pointerInput(Unit) {
                     detectDragGestures(
@@ -145,7 +164,14 @@ fun NavigationPill(
                         },
                     )
                 },
+            shape = pillShape,
             color = Color.Transparent,
+            border = if (isFloating) {
+                androidx.compose.foundation.BorderStroke(0.8.dp, Color.White.copy(alpha = 0.18f))
+            } else {
+                null
+            },
+            shadowElevation = if (isFloating) 12.dp else 0.dp,
             tonalElevation = 0.dp,
         ) {
             Box(modifier = Modifier.fillMaxWidth()) {
@@ -175,19 +201,28 @@ fun NavigationPill(
                         ),
                 )
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.5.dp)
-                        .align(Alignment.TopCenter)
-                        .background(Color.White.copy(alpha = 0.16f)),
-                )
+                if (!isFloating) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.5.dp)
+                            .align(Alignment.TopCenter)
+                            .background(Color.White.copy(alpha = 0.16f)),
+                    )
+                }
 
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .windowInsetsPadding(NavigationBarDefaults.windowInsets)
-                        .padding(top = 6.dp, bottom = 4.dp),
+                        .then(
+                            if (isFloating) {
+                                Modifier.padding(top = 6.dp, bottom = 6.dp)
+                            } else {
+                                Modifier
+                                    .windowInsetsPadding(NavigationBarDefaults.windowInsets)
+                                    .padding(top = 6.dp, bottom = 4.dp)
+                            },
+                        ),
                 ) {
                     NavigationPillItemBackground(
                         pillWidth = pillIndicatorWidth,

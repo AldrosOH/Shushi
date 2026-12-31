@@ -58,6 +58,11 @@ class UiPreferences(
         32,
     )
 
+    val floatingNavBar: Preference<Boolean> = preferenceStore.getBoolean(
+        "pref_nav_bar_floating",
+        true,
+    )
+
     companion object {
         fun dateFormat(format: String, locale: Locale): DateTimeFormatter = when (format) {
             "" -> DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)

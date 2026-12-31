@@ -983,14 +983,32 @@ class AnilistDiscoveryRepository(
             tz.await() to ap.await()
         }
 
-        val hdBanner = taizenAssets?.backdropUrl
-            ?: anipmArt?.backdropUrl
-            ?: tvMazeBackdropCache[anime.id]
-            ?: fetchTvMazeBackdrop(
-                anilistId = anime.id,
-                imdbId = imdbIdCache[anime.id],
-                searchTitles = anime.searchTitles(),
-            )
+        val isSequelOrMovie = isMovie ||
+            listOfNotNull(anime.title, anime.englishTitle, anime.romajiTitle).any { t ->
+                SEQUEL_BANNER_HINT_REGEX.containsMatchIn(t)
+            }
+
+        val hdBanner = if (isSequelOrMovie) {
+            // For sequels & movies, prefer per-entry banners over shared franchise TVDB show backdrops
+            anipmArt?.backdropUrl
+                ?: anime.bannerImage?.takeIf { it.isNotBlank() }
+                ?: taizenAssets?.backdropUrl
+                ?: tvMazeBackdropCache[anime.id]
+                ?: fetchTvMazeBackdrop(
+                    anilistId = anime.id,
+                    imdbId = imdbIdCache[anime.id],
+                    searchTitles = anime.searchTitles(),
+                )
+        } else {
+            taizenAssets?.backdropUrl
+                ?: anipmArt?.backdropUrl
+                ?: tvMazeBackdropCache[anime.id]
+                ?: fetchTvMazeBackdrop(
+                    anilistId = anime.id,
+                    imdbId = imdbIdCache[anime.id],
+                    searchTitles = anime.searchTitles(),
+                )
+        }
         val finalBanner = hdBanner ?: anime.bannerImage
         if (!finalBanner.isNullOrBlank()) {
             detailBannerCache[anime.id] = finalBanner
@@ -3749,3 +3767,8 @@ private fun cleanWikiMarkup(raw: String): String {
         .replace(Regex("\\s+"), " ")
         .trim()
 }
+
+private val SEQUEL_BANNER_HINT_REGEX = Regex(
+    """\b(?:season\s*[2-9]|part\s*[2-9]|cour\s*[2-9]|2nd|3rd|[4-9]th|movie|film|arc|hen|chapter|final|ii|iii|iv|v)\b""",
+    RegexOption.IGNORE_CASE,
+)

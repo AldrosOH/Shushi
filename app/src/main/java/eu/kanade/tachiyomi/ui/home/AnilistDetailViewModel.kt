@@ -178,6 +178,7 @@ class AnilistDetailViewModel(
     private var episodeResolveJob: Job? = null
     private var fillerJob: Job? = null
     private val requestedEpisodeChunks = ConcurrentHashMap.newKeySet<String>()
+    private val seenStreamingSignatures = mutableMapOf<Pair<String, String>, Int>()
 
     private val _events = Channel<HomeEvent>(Channel.UNLIMITED)
     val events: Flow<HomeEvent> = _events.receiveAsFlow()
@@ -520,13 +521,27 @@ class AnilistDetailViewModel(
                         )
 
                         val needsBanner = detailLoadState.value.heroArtUrl == null
-                        val resolvedBanner = if (needsBanner) {
+                        val ownBanner = if (needsBanner) {
                             anilistRepository.getDetailBannerUrl(
                                 anime = detail.anime,
                                 forceRefresh = forceRefresh,
                             )
                         } else {
                             null
+                        }
+                        val resolvedBanner = if (needsBanner && ownBanner.isNullOrBlank()) {
+                            // If this sequel/movie has no own banner, fall back to the main series (prequel/parent) banner
+                            val parentAnime = detail.relations
+                                .firstOrNull { it.relationType == "PREQUEL" || it.relationType == "PARENT" }
+                                ?.anime
+                            parentAnime?.let { parent ->
+                                anilistRepository.getDetailBannerUrl(
+                                    anime = parent,
+                                    forceRefresh = false,
+                                ) ?: parent.bannerImage?.takeIf { it.isNotBlank() }
+                            }
+                        } else {
+                            ownBanner
                         }
                         val finalLogo = if (suppressDuplicateLogo) null else currentResolvedLogo
                         val resolvedSequelLogo = if (
@@ -1210,8 +1225,6 @@ class AnilistDetailViewModel(
         likedAnimeStore.toggleLike(anime)
     }
 
-    private val seenStreamingSignatures = mutableMapOf<Pair<String, String>, Int>()
-
     private fun normalizeEpisodeTitleForCompare(raw: String?): String {
         return raw
             ?.trim()
@@ -1231,6 +1244,12 @@ class AnilistDetailViewModel(
     ): List<DetailEpisodeUi> {
         val anime = detail.anime
 
+        val hasSeriesPrequel = detail.relations.any { rel ->
+            rel.relationType == "PREQUEL" &&
+                rel.anime.format in setOf("TV", "TV_SHORT", "ONA")
+        }
+        val isSequelEntry = seasonNumber > 1 || hasSeriesPrequel
+
         val streamEp1 = detail.streamingEpisodes.firstOrNull { it.number == 1 }
             ?: detail.streamingEpisodes.firstOrNull()
         val streamSig = streamEp1?.let {
@@ -1238,7 +1257,7 @@ class AnilistDetailViewModel(
         }
         val isKnownDuplicateStream = if (streamSig != null && (streamSig.first.isNotEmpty() || streamSig.second.isNotEmpty())) {
             val ownerSeason = seenStreamingSignatures[streamSig]
-            if (seasonNumber == 1) {
+            if (!isSequelEntry) {
                 seenStreamingSignatures[streamSig] = 1
                 false
             } else {
@@ -1254,18 +1273,28 @@ class AnilistDetailViewModel(
             ?.let(::normalizeEpisodeTitleForCompare)
             .orEmpty()
         val streamEp1Norm = streamSig?.first.orEmpty()
-        val conflictsWithSeasonMeta = seasonNumber > 1 &&
+        val conflictsWithSeasonMeta = isSequelEntry &&
             metaEp1Norm.isNotEmpty() &&
             streamEp1Norm.isNotEmpty() &&
             metaEp1Norm != streamEp1Norm
 
+        // Filter out anime where AniList's Crunchyroll streamingEpisodes are actually promo clips
+        // (e.g., Kiznaiver has "PV 1", "Voice Actor 01: ...", "CM", "Characters Vol 1").
+        val isPromoStreamingList = detail.streamingEpisodes.isNotEmpty() &&
+            detail.streamingEpisodes.count { ep ->
+                PROMO_STREAMING_EPISODE_REGEX.containsMatchIn(ep.title.trim())
+            } >= 2
+
         // AniList often attaches Season 1's Crunchyroll streamingEpisodes onto later seasons
-        // (including same-length sequels like Tokyo Ghoul S1/√A/:re all having 12 episodes).
-        val trustAniListStreaming = seasonNumber == 1 || (
-            detail.streamingEpisodes.isNotEmpty() &&
-                detail.streamingEpisodes.size <= targetCount &&
-                !isKnownDuplicateStream &&
-                !conflictsWithSeasonMeta
+        // (including same-length sequels like Tokyo Ghoul S1/√A/:re all having 12 episodes,
+        // and individual Attack on Titan sequel pages where seasonNumber is 1).
+        val trustAniListStreaming = !isPromoStreamingList && (
+            !isSequelEntry || (
+                detail.streamingEpisodes.isNotEmpty() &&
+                    detail.streamingEpisodes.size <= targetCount &&
+                    !isKnownDuplicateStream &&
+                    !conflictsWithSeasonMeta
+                )
             )
 
         val streamByNumber = if (trustAniListStreaming) {
@@ -1528,3 +1557,8 @@ internal fun mergeSeasonThemeSongs(
     }
     return result
 }
+
+private val PROMO_STREAMING_EPISODE_REGEX = Regex(
+    """^(?:PV|CM|TEASER|TRAILER)\b|\bVOICE\s+ACTOR\s*\d*\b|\bCHARACTERS?\s+VOL\.?\s*\d+\b|\bPREVIEW\b""",
+    RegexOption.IGNORE_CASE,
+)

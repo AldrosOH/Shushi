@@ -400,6 +400,7 @@ class DiscordRPCService : Service() {
 
             val largeImage = normalizePosterCandidateUrl(playerData.thumbnailUrl)
                 ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                ?.let(::upgradePosterResolution)
                 ?: SHUSHI_LOGO_URL
             val smallImage = SHUSHI_LOGO_URL
 
@@ -620,15 +621,33 @@ class DiscordRPCService : Service() {
         }
 
         private fun upgradePosterResolution(url: String): String {
-            var upgraded = url
+            var upgraded = url.trim()
             if (upgraded.contains("anilist", ignoreCase = true) && upgraded.contains("/cover/")) {
                 upgraded = upgraded
                     .replace("/cover/small/", "/cover/large/")
                     .replace("/cover/medium/", "/cover/large/")
             }
-            if (upgraded.contains("cdn.myanimelist.net/images/anime/", ignoreCase = true)) {
+            if (upgraded.contains("cdn.myanimelist.net", ignoreCase = true)) {
+                // Strip MAL thumbnail resize prefixes like /r/50x70/ or /r/225x320/
+                upgraded = upgraded.replace(
+                    Regex("""/r/\d+x\d+/images/""", RegexOption.IGNORE_CASE),
+                    "/images/",
+                )
+                // Upgrade MAL thumbnail/regular filenames (e.g. 12345t.jpg or 12345.jpg) to large (12345l.jpg)
+                if (upgraded.contains("/images/anime/", ignoreCase = true)) {
+                    upgraded = upgraded.replace(
+                        Regex("""(\d+)t?\.(jpg|jpeg|webp)(\?.*)?$""", RegexOption.IGNORE_CASE),
+                        "$1l.$2$3",
+                    )
+                }
+            }
+            if (upgraded.contains("media.kitsu.app", ignoreCase = true) ||
+                upgraded.contains("media.kitsu.io", ignoreCase = true)
+            ) {
                 upgraded = upgraded
-                    .replace(Regex("""t\.(jpg|jpeg|webp)$""", RegexOption.IGNORE_CASE), "l.$1")
+                    .replace("/tiny.", "/large.")
+                    .replace("/small.", "/large.")
+                    .replace("/medium.", "/large.")
             }
             return upgraded
         }

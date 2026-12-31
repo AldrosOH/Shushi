@@ -125,6 +125,11 @@ object SettingsAppearanceScreen : SearchableSettings {
             title = "Effects",
             preferenceItems = listOf(
                 Preference.PreferenceItem.SwitchPreference(
+                    preference = uiPreferences.floatingNavBar,
+                    title = "Floating navigation bar",
+                    subtitle = "Float as a rounded pill (turn off for sticky bottom bar)",
+                ),
+                Preference.PreferenceItem.SwitchPreference(
                     preference = uiPreferences.navBarTransparencyEnabled,
                     title = "Transparency effects",
                     subtitle = "Enable frosted glass blur on the bottom navigation bar",

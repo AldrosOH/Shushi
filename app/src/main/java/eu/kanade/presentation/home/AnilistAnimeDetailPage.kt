@@ -2572,16 +2572,17 @@ private fun KurosawEpisodeRowCard(
             // Top-left flush FILLER corner badge matching rgb(255, 214, 53)
             if (episode.isFiller) {
                 Surface(
-                    shape = RoundedCornerShape(bottomEnd = 8.dp),
+                    shape = RoundedCornerShape(bottomEnd = 6.dp),
                     color = Color(0xFFFFD635),
                     modifier = Modifier.align(Alignment.TopStart),
                 ) {
                     Text(
                         text = "FILLER",
                         color = Color(0xFF141100),
-                        fontSize = 9.sp,
+                        fontSize = 8.sp,
+                        lineHeight = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }

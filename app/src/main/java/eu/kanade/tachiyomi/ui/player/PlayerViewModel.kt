@@ -1697,6 +1697,9 @@ class PlayerViewModel(
                 }
 
                 throw e
+            } catch (e: ExceptionWithStringResource) {
+                logcat(LogPriority.ERROR, e) { e.message ?: "No available videos" }
+                _eventFlow.emit(Event.InitialEpisodeError(e))
             }
         }
     }
